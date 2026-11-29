@@ -4,18 +4,19 @@
 
 [![Instagram: @frankhashdj](https://img.shields.io/badge/Instagram-%40frankhashdj-E4405F?logo=instagram&logoColor=white)](https://instagram.com/frankhashdj)
 
-**Run the Pioneer DJ XDJ-RX3 *rekordbox* standalone player on a Denon DJ SC Live 4.**
+**Run the Pioneer DJ XDJ-RX3 *rekordbox* standalone player on a Numark Mixstream Pro Plus, with the original Denon DJ SC Live 4 port retained.**
 
-rblive4 runs the ARM32 `rekordbox` player application (`rbp`, called `rb`
-internally) extracted from **XDJ-RX3 firmware v1.20** on the **Denon DJ SC
-Live 4** (`JP21` / internal name `SCX-4`, Rockchip RK3288, Engine OS).
+numixplusrb runs the ARM32 `rekordbox` player application (`rbp`, called `rb`
+internally) extracted from **XDJ-RX3 firmware v1.20** on the **Numark Mixstream
+Pro Plus** (`NH08S`, Rockchip RK3288, az0x/systemd). The original **Denon DJ SC
+Live 4** (`JP21` / `SCX-4`) target remains supported by the same tree.
 
-The SC Live 4 shares its SoC, touchscreen controller, 800×1280 portrait panel,
-MIDI control-surface architecture and Buildroot 2023.02.11 base with the Denon
-Prime GO, so the design of the working Prime GO port carries over almost
-unchanged.
+Both controllers share the RK3288 SoC, ILI2117 touchscreen, 800×1280 portrait
+panel and ALSA MIDI control-surface transport. The device-specific work is the
+MIDI map, audio codec layout and vendor-service handling; the shims and
+launchers detect the product at runtime, so one build serves both.
 
-> rblive4 is an **interoperability / preservation** project. It contains **no
+> numixplusrb is an **interoperability / preservation** project. It contains **no
 > Pioneer/AlphaTheta firmware, no `rbp` binary, no Denon software and no
 > rekordbox content.** You supply your own extracted assets. See
 > [NOTICE.md](NOTICE.md).
@@ -23,6 +24,9 @@ unchanged.
 ---
 
 ## What it does
+
+The table below is the shared/JP21 baseline; the Mixstream Pro Plus additions
+follow immediately after it.
 
 | Subsystem | Detail | Doc |
 |---|---|---|
@@ -36,14 +40,38 @@ unchanged.
 | Launcher | `start-rb.sh` stops Engine OS and brings up the player | [docs/11](docs/11-runtime-launcher.md) |
 | Device access | persistent root SSH via the `/data` overlay (`freelive4` method) | [docs/01](docs/01-device-survey.md) |
 
+## Implemented on the Numark Mixstream Pro Plus (NH08S)
+
+| Area | Implemented behaviour | Doc |
+|---|---|---|
+| Runtime | Patched ARM32 `rbp` in the soft-float glibc-2.13 chroot; manual launcher with core capture and real exit-status reporting (`/data/start-rb-coredump.sh` during diagnosis) | [docs/11](docs/11-runtime-launcher.md), [docs/13](docs/13-mixstream-pro-plus-roadmap.md) |
+| Controls | Full NH08S MIDI map: decks on ch 2/3, four pads per deck plus SHIFT page, jog touch/rotate, pitch fader/bend, browse/menu/view, two mixer strips and Beat FX | [docs/08](docs/08-controls.md) |
+| Settings keys | **Tap** opens rbp's settings MENU; **SHIFT + Settings** opens rbp's SHORTCUT menu (restored original mapping) | [docs/08](docs/08-controls.md) |
+| Recording | **SHIFT + right-deck Wheel/VINYL** starts/stops master-mix WAV recording into `PIONEER REC` on slot 2 (SD card); native REC icon/timer follow the engine, and eject/power stop the file first | [docs/08](docs/08-controls.md#master-mix-recording-to-usb2-nh08s), [docs/10](docs/10-usb.md) |
+| Audio | 6-channel S24_LE on `hw:1,0`: master 0/1, headphones 2/3 and ETA5805 speakers 4/5; software speaker gain follows CC17; startup mute/fade retained | [docs/09](docs/09-audio.md), [docs/13](docs/13-mixstream-pro-plus-roadmap.md) |
+| Display / touch | Rotated DirectFB deck UI (`DFB_ROTATE=right`), runtime ILI2117 event-node detection and axis mirroring for the Mixstream panel | [docs/06](docs/06-display.md), [docs/07](docs/07-touch.md) |
+| LEDs / meters | Transport and FX LEDs mirror rbp state; global stereo 5-LED VU from post-main peaks; pad LEDs and FX-select LEDs follow rbp's own state | [docs/08](docs/08-controls.md) |
+| USB / source | Stick or SD presented as USB1 with `export.pdb` import; Browse push opens SOURCE then selects USB1; SoundSwitch is repurposed as SOURCE; hotplug remounts stale slots | [docs/10](docs/10-usb.md) |
+| Eject / power | **SHIFT + SoundSwitch** stops both USB channels and ejects all removable media; the stock power button runs a graceful rbp shutdown before power-off; the pre-existing `/data/enginex` layer is preserved | [docs/15](docs/15-nh08s-power-and-eject.md) |
+| Stability | Required rbp crash patch applied; optional BeatSync NULL-`BeatPosInfo` fix is available with `--fix-beat-sync-null` but is not enabled by default | [docs/12](docs/12-troubleshooting.md), [tools/patch-rbp](tools/patch-rbp/PATCHES.md) |
+
+The SC Live 4 (`JP21`) checks and launcher remain unchanged; this table is the
+Mixstream Pro Plus feature set. See the [roadmap](docs/13-mixstream-pro-plus-roadmap.md)
+and [live survey](docs/14-mixstream-pro-plus-survey.md) for the measured device
+facts.
+
 ## Limitations
 
-* The speaker/booth level is fixed via `SPEAKER_GAIN`; the panel knob is not
-  used.
-* DJ FX parameter / layer encoders, StopTime and some shift actions are not
-  mapped.
-* Pad RGB colours and pad-mode LEDs are not driven.
-* Autostart is not provided; the launcher is run manually.
+* Autostart is not provided; launchers are run manually. On the Mixstream the
+  diagnostic launcher is `sh /data/start-rb-coredump.sh`.
+* The Mixstream has no dedicated LOOP, KEY LOCK, SLIP, CENSOR, QUANTIZE or
+  MASTER button; those actions use SHIFT gestures or are forced off.
+* Built-in speaker audibility and final touch alignment still need subjective
+  confirmation on the Mixstream; the core two-deck workflow is working.
+* The optional BeatSync NULL fix is opt-in and is not applied to deployed
+  binaries.
+* SC Live 4 pad RGB colours and its four-strip mixer behaviour remain
+  unchanged; the Mixstream uses its own two-strip map.
 
 ---
 
@@ -58,61 +86,66 @@ unchanged.
        └──────────────────────┬───────────────────────┘
                               │  rbp-audio
                               ▼
-   Denon SC Live 4  ──  soft-float glibc-2.13 chroot  ──  rbp
+   Mixstream Pro Plus / SC Live 4 ── soft-float glibc-2.13 chroot ── rbp
         │                    ( /data/rbx3-run )
         │
         ├── display   : rebuilt DirectFB fbdev module (rotate + real fb format)
         ├── touch     : fbshim-tsc.so  (ILI2117 evdev → RX3 tsc2007 protocol)
-        ├── controls  : knobshim2.so   (SC Live 4 MIDI → rbp keycodes + LEDs/VU)
-        ├── audio     : audioshim.so   (JUCE/ALSA → hw:1,0 8-channel JP21 codec)
+        ├── controls  : knobshim2.so   (NH08S or JP21 MIDI → rbp keys + LEDs/VU)
+        ├── audio     : audioshim.so   (JUCE/ALSA → 6-ch NH08S or 8-ch JP21 codec)
         ├── usb       : usb-watch.sh + native DeviceSQL import
         └── daemons   : edb_streamd
 ```
 
 There is no emulation: the real `rbp` binary from the XDJ-RX3 firmware runs
-directly, with a set of thin shims translating the SC Live 4's hardware into
+directly, with a set of thin shims translating each controller's hardware into
 what `rbp` expects.
 
 ## Why it works
 
-The SC Live 4 is a Rockchip **RK3288** (ARMv7 hard-float) device running the
-same `6.1.111-inmusic` kernel family and Buildroot 2023.02.11 userland as the
-Prime GO. The subsystems `rbp` cares about match almost exactly:
+Both targets are Rockchip **RK3288** (ARMv7 hard-float) devices with an
+800×1280 portrait framebuffer and an ILI2117 touch controller. The Mixstream
+Pro Plus runs az0x 5.0.19 **scarthgap** with systemd and a newer 6.18 RT
+kernel; the SC Live 4 runs Buildroot 2023.02.11 with a 6.1 kernel. The
+subsystems `rbp` cares about still match closely:
 
-* **Display** — `/dev/fb0` `rockchipdrmfb`, DSI 800×1280 portrait, 32 bpp,
-  triple-buffered (virtual 800×3840).
-* **Touch** — **ILI2117** capacitive, evdev `/dev/input/event0`.
+* **Display** — `/dev/fb0` `rockchipdrmfb`, 800×1280 portrait, 32 bpp,
+  triple-buffered. Mixstream needs `DFB_ROTATE=right`.
+* **Touch** — **ILI2117** capacitive; the shim resolves the event node at
+  runtime and mirrors both axes for the Mixstream rotation.
 * **Controls** — ALSA MIDI **"Control Surface"** (seq client 16, raw MIDI
-  `midiC0D0`). Only the *mapping* differs (4-channel deck).
-* **Audio** — `JP21` codec on `hw:1,0` with **8 playback channels**
-  (S32_LE, 44.1 kHz).
-* **Storage** — `/data` is a 5.9 GB ext4 partition with ~5.6 GB free.
-* **Root access** — already persistent via the `freelive4` `/data` overlay +
-  `/etc/ld.so.preload` method.
+  `midiC0D0`). The transport is shared; the NH08S and JP21 maps differ.
+* **Audio** — Mixstream NH08 codec on `hw:1,0` with **6 channels S24_LE**
+  (master, headphones, ETA5805 speakers); SC Live 4 JP21 uses **8 channels**.
+* **Storage** — `/data` holds the chroot and launchers on both devices.
+* **Root access** — persistent on the SC Live 4 via the `freelive4` overlay;
+  the Mixstream already exposes root SSH through its `/data/enginex` layer,
+  which this project preserves.
 
-The real new work is the **control-surface MIDI map** (the SC Live 4's
-buttons/pads/jog send different MIDI messages than the Prime GO) and the
-**8-channel audio shim**.
+The real work is therefore the **device-specific MIDI map**, the **audio
+layout shim**, and safe handling of each vendor's services. The SC Live 4
+baseline remains in [docs/03](docs/03-port-plan.md).
 
 ---
 
 ## Repository layout
 
 ```
-rblive4/
+numixplusrb/
 ├── README.md                 you are here
 ├── TUTORIAL.md               build → deploy → run, end to end
 ├── NOTICE.md                 copyright / legal notes
 ├── LICENSE                   MIT (our code)
 ├── docs/                     findings & subsystem documentation (see docs/README.md)
 │   ├── 00-overview … 12-troubleshooting
-│   └── (survey, hardware, port plan, assets, chroot, display, touch,
-│        controls, audio, usb, launcher, troubleshooting)
+│   ├── 13-mixstream-pro-plus-roadmap.md
+│   ├── 14-mixstream-pro-plus-survey.md
+│   └── 15-nh08s-power-and-eject.md
 ├── scripts/
 │   ├── build-chroot.sh       host: assemble the soft-float chroot tarball
-│   ├── patch-rbp-sclive4.py  SC Live 4-only rbp patch (getPcController)
-│   ├── device/               scripts that run on the SC Live 4 (+ timeout.c)
-│   └── shims/                LD_PRELOAD shims (soft-float, JP21) + Makefile
+│   ├── patch-rbp-sclive4.py  rbp getPcController crash patch
+│   ├── device/               launchers/eject/power helpers for both devices
+│   └── shims/                LD_PRELOAD shims (soft-float, NH08S + JP21) + Makefile
 ├── tools/
 │   ├── patch-rbp/            shared rbp patch table (stock -> rbp-audio)
 │   ├── build-directfb/       DirectFB 1.4.16 patch + build notes
@@ -135,21 +168,21 @@ Full instructions live in **[TUTORIAL.md](TUTORIAL.md)**. The short version:
 #    + directfbrc + touch calibration)
 RX3=/path/to/extracted scripts/build-chroot.sh   # -> work/rbx3-run.tgz
 
-# 3. deploy
+# 3. deploy (stop rbp and follow the unmount-first recipe in docs/05)
 scp work/rbx3-run.tgz root@<device>:/data/
-ssh root@<device> 'mkdir -p /data/rbx3-run; zcat /data/rbx3-run.tgz | tar x -C /data/rbx3-run; chown -R root:root /data/rbx3-run'
 
-# 4. ship the device scripts + run the launcher
+# 4. ship the device scripts + run the right launcher
 scp scripts/device/* root@<device>:/data/
-ssh root@<device> 'sh /data/start-rb.sh'
+ssh root@<device> 'sh /data/start-rb.sh'                         # SC Live 4 (JP21)
+ssh root@<device> 'nohup setsid sh /data/start-rb-coredump.sh &'  # Mixstream Pro Plus (NH08S)
 ```
 
 ## What is *not* in this repo
 
-To stay clean, rblive4 deliberately excludes:
+To stay clean, numixplusrb deliberately excludes:
 
 * any `.UPD`, `.iso`, firmware image or `rbp` executable,
-* Denon / Engine OS files,
+* Denon / Numark / Engine OS files,
 * rekordbox music databases or media,
 * any firmware key,
 * downloaded firmware or decryption tooling (handled by the related projects),
@@ -157,16 +190,18 @@ To stay clean, rblive4 deliberately excludes:
 
 ## Related projects
 
-rblive4 is one of several XDJ-RX3 `rb` porting projects. Firmware acquisition,
+numixplusrb is one of several XDJ-RX3 `rb` porting projects. Firmware acquisition,
 decryption and key handling are **out of scope** here; the separate **PrimeBox**
 project (the Prime GO port) covers that pipeline, and **rb2go** / **chromebit**
 explore other targets. Root-shell access to the SC Live 4 is covered by
-**freelive4**. Obtain those projects separately.
+**freelive4**; the Mixstream Pro Plus already exposes root SSH through its
+`/data/enginex` layer. Obtain those projects separately.
 
 ## Credits
 
 * Pioneer DJ / AlphaTheta — XDJ-RX3 and its GPL source distribution.
 * Denon DJ / inMusic — SC Live 4 hardware.
+* Numark / inMusic — Mixstream Pro Plus hardware.
 * DirectFB, JUCE, ALSA and glibc maintainers.
 
 See [NOTICE.md](NOTICE.md) for licensing details.
