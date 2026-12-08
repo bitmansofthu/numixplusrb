@@ -29,8 +29,8 @@ Symptom → cause → fix.
 | Quantize stays on (Mixstream has no QUANTIZE key) | rbp's engine state is inherited from the RX3 | `nh08s_quantize_off()` forces deck 1/2 + Beat FX quantize off for the first 30 s ([08](08-controls.md)) |
 | Settings button opens rbp's menu but SHIFT + Settings does nothing | the Settings key is global note 7, while Shift is the per-deck note 28 | `handle_note()` sends `0x0206` K_MENU normally and `0x0210` K_SHORTCUT while Shift is held ([08](08-controls.md)) |
 | FX select LEDs are all dark on the Mixstream | rbp's `StatWatcher` is null before initialisation, or the selector position is one of the 10 without a button | the shim mirrors byte `+0xa` (`g_ui → +0x38 → +0x1c`); positions 0/1/6/9 light Delay/Echo/Flanger/Trans and everything else is deliberately off ([08](08-controls.md)) |
-| Deck FX paddle no longer moves Beat FX to that deck | by design: the paddle is momentary only and never changes the channel | Beat FX starts on **MASTER**; use SHIFT + DELAY (ch1) / SHIFT + PHASER (ch2) ([08](08-controls.md)) |
-| SHIFT + SYNC does nothing (or just syncs) | Shift is the per-deck note 28 and must be down *before* SYNC | hold deck Shift, then press SYNC → `0x4111` K_MASTER; the release is swallowed so no `K_SYNC` is sent ([08](08-controls.md)) |
+| Deck FX paddle no longer moves Beat FX to that deck | by design: the paddle toggles the effect on/off but never changes the channel | Beat FX starts on **MASTER**; use SHIFT + DELAY (ch1) / SHIFT + PHASER (ch2) ([08](08-controls.md)) |
+| Master deck cannot be selected on the Mixstream | there is no dedicated MASTER button; SHIFT + SYNC is no longer mapped | hold deck SYNC (note 8) for ~600 ms → `0x4111` K_MASTER; a plain tap still sends `0x4112` K_SYNC ([08](08-controls.md)) |
 | SHIFT + pitch bend + does not switch quantize back off | older shim builds were enable-only | SHIFT + pitch bend + now **toggles** `0x410b` per deck (ch2 = deck 1, ch3 = deck 2); pressing again turns it off ([08](08-controls.md)) |
 | Pitch fader works backwards on Mixstream | JP21 formula assumes `invert: true`; the NH08S QML has no invert | `handle_pitch()` negates for NH08S; top = faster ([08](08-controls.md)) |
 | Jog feels wrong on Mixstream (too fast, or slow / inert after the PPR fix) | rev/s comes from the panel's counts/rev, while rbp drives scratch and seek from the position counter | NH08S sends a **3600-pulse revolution** (`JOG_OUT_PPR`; `JogPulse` = 12.25 samples/pulse) and multiplies the speed by `JOG_SPEED_GAIN=1.5` (rbp bends only above 0.5 rev/s). `JOG_PPR=1638` is the panel's hardware counts/rev. Also make sure `JOG_VERBOSE` is off — per-event logging stalls the wheel ([08](08-controls.md)) |
@@ -55,6 +55,24 @@ Symptom → cause → fix.
 | SHIFT + pad does not delete a hot cue | `(1<<16)|keycode` only stores the low 16 bits in `IKeyInput+0x8`, so rbp never sees SHIFT | send `0x4103` press/release on the deck channel while note 28 is held; `sendKey()`'s `isPressed(0x4103, ch)` makes `pad_HotCue()` clear the cue ([08](08-controls.md)) |
 | All four pads dark / wrong in HOT CUE mode | rbp's `LedStat` ids 18–25 were not mirrored, or the panel needs `LedType.Simple` velocities | use Note On `0x7f` / Note Off `0x00`, state 2 = blink ([08](08-controls.md)) |
 
+## Beat sync / audio-thread crashes
+
+### SIGSEGV in `playengine::BeatSync::checkPrecision()` (NH08S, 2026-11-26 12:06 UTC)
+
+- Core: `/media/usb1/sda1/JuceALSA.2026-11-26T120600Z.core.zst` (plus `.metadata` and `.log.zst`), PID 832, `signal=11`.
+- Stack: `djengine::DjEngineIF::audioDeviceIOCallback` → `playengine::SyncMgr::sync` → `BeatSync::checkAllPrecision` → `checkPrecision`; fault at `0x7c404`, `ldr r2, [r3, #0x24]` with `r3 = 0`.
+- `BeatSync` keeps two 88-byte `BeatSyncInfo` records: `+0` is `Player*`, `+4` is the cached `Player::getBeatPosInfo()` pointer. Deck 1's pointer is valid; deck 2's is NULL.
+- Deck 2 also has `Player::readerOwner.reader == NULL` (deck 1's is valid). `getBeatPosInfo()` returns `reader->beatPos` via `ReaderOwner +4` then `+0x69c`, so with no loaded reader it returns NULL.
+- `BeatSync::duplicateMaster()` (`0x7ca08`) stores that NULL at `BeatSyncInfo[1]+4` and still arms the precision path; the audio thread dereferences it on the next callback.
+- Timing: USB detach/attach and `export.pdb` reopen at 12:05:01–12:05:34, then SOURCE/BACK/BROWSE and deck-2 PLAY (`0x4101`) immediately before the crash. Earlier USB-only sessions without deck-2 PLAY did not crash.
+- The function is byte-identical to stock `extracted/rbp-audio`; this is **not** caused by our rbp patch, the shims, or the DirectFB/fbdev work.
+
+**Minimal fix (crash suppression):** a NULL guard on the four `ldr ..., [BeatPosInfo, #0x24]` sites — `checkPrecision()` at `0x7c310` / `0x7c404` and `calcBeatDifference()` at `0x7d3a4` / `0x7d484`. A 24-byte ARM code cave checks the pointer and sets the loaded value to 0, letting the existing `cmp ..., #0` path skip the precision correction. This stops the SIGSEGV but leaves the stale sync state, so the correction is silently skipped.
+
+**Root-cause fix (preferred):** in `duplicateMaster()` (`0x7caa8`, `0x7cc78`, `0x7ccf4`) make the cached `getBeatPosInfo()` stores conditional so a NULL pointer is never written to `BeatSyncInfo+4`. The optional patch combines this with the NULL-safe cave above, so an already-armed `+25`/`+49` precision gate cannot crash the audio thread even if the pointer was left NULL by another path. `syncBeat()`'s own dereferences (`0x7b4ac`, `0x7b558`, `0x7b570`, `0x7b6a4`) are already behind a reader-ready check.
+
+Both changes are implemented in `tools/patch-rbp/rbp_patch.py` behind the opt-in flag `--fix-beat-sync-null`; they are **not** part of the standard build. No patched binary has been built or deployed; rbp was restarted unchanged for further observation.
+
 ## USB
 
 | Symptom | Cause | Fix |
@@ -62,6 +80,24 @@ Symptom → cause → fix.
 | Stick never detected | `usb-watch.sh` not running, or wrong bus | SC Live 4 media port is **usb1** (`USBWATCH_BUSES="1 2 3"`) ([10](10-usb.md)) |
 | Generic "USB1", 0 tracks after a restart | stale DeviceSQL guard/req locks | `rm -f /tmp/guard_LocalDBServer /tmp/req_LocalDBServer`, then re-notify ([10](10-usb.md)) |
 | Stick ejects after ~30 s | `edisksd.service` running | stop it in the launcher |
+| SHIFT + SoundSwitch does nothing | SHIFT not held first, or the eject latch is still set | hold deck SHIFT, then press SoundSwitch; watch `/tmp/knobshim.log` with `KNOB_VERBOSE=1` ([15](15-nh08s-power-and-eject.md)) |
+| Only one deck stops on eject | parallel `UsbStop 0x8002` burst coalesced in rbp | restart rbp with `USBSTOP_SEQUENTIAL=1` (`USBSTOP_GAP_MS` to tune) ([15](15-nh08s-power-and-eject.md)) |
+| Eject reports `unmount FAILED` | a file in the mount is still open | stop playback/browser; the script retries lazily and still releases the device. Full log: `/data/usb-eject.log` ([15](15-nh08s-power-and-eject.md)) |
+| Ejected stick remounts immediately | USB watcher restarted before the device disappeared, or `edisksd` is running | the watcher is stopped during eject; stop `edisksd` ([10](10-usb.md)) |
+| SD card not seen as USB2 | card inserted while `edisksd` owns it, or its `/sys/block/<dev>/device/type` is not `SD` | `sh /data/usb-watch.sh status` lists detected media and both slots; the internal eMMC (`MMC`) is deliberately ignored ([10](10-usb.md)) |
+| Ejected SD card remounts by itself | the card is still in the slot | expected: it stays in `/tmp/usb-held` until pulled and reinserted ([15](15-nh08s-power-and-eject.md)) |
+| SHIFT + right VINYL logs `REC NOT READY (no USB2 media)` | slot 2 has no card/stick, or `/tmp/usb-name-2` is missing | insert media and confirm `sh /data/usb-watch.sh status`; the shim gates on `/tmp/usb-name-2` ([10](10-usb.md)) |
+| SHIFT + right VINYL logs `prepare timeout` / `start timeout` | target not writable, less than ~32 MB free, or 999 files already used | check `/tmp/knobshim.log`, free space on `PIONEER REC/` and the file count ([08](08-controls.md#master-mix-recording-to-usb2-nh08s)) |
+| REC icon invisible but a WAV keeps growing | on-screen status reads the engine, which is recording; the icon may not repaint until the next UI tick | stop with the same gesture and check `/tmp/knobshim.log` for `REC START`/`REC STOP` ([08](08-controls.md#master-mix-recording-to-usb2-nh08s)) |
+| `RECTMP.WAV` left after removing a card | recording was cut without the mailbox stop | always eject with SHIFT + SoundSwitch or the power button; `/data/rec-stop.sh` finalises the WAV first ([15](15-nh08s-power-and-eject.md)) |
+
+## Power button
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Power button still hard-powers-off without teardown | hook not installed (missing `/data/poweroff-hook.so` or `/data/rbp-shutdown.sh`) or the daemon failed to restart | `systemctl cat az01-power-button.service` must show the `/run` drop-in; check `/data/start-rb.log` and `/data/rbp-shutdown.log` ([15](15-nh08s-power-and-eject.md)) |
+| Hook remains active after returning to Engine OS | `stop-rbp-return-engine.sh` was not used | remove `/run/systemd/system/az01-power-button.service.d` and restart the unit ([15](15-nh08s-power-and-eject.md)) |
+| No `/data/rbp-shutdown.log` after pressing power | daemon did not call libc `reboot()` or the `.so` failed to load | `systemctl status az01-power-button.service`; check the daemon environment ([15](15-nh08s-power-and-eject.md)) |
 
 ## Audio
 
@@ -94,7 +130,16 @@ Symptom → cause → fix.
 ## Diagnostic tools
 
 * `tools/touchdump` (static ARM) — ILI2117 ranges + live events.
-* `crashcatch.so` — SIGSEGV `pc`/`lr` → `/tmp/crash.log`.
+* `crashcatch.so` — SIGSEGV only: `pc`/`lr` → `/tmp/crash.log`; its handler
+  exits the process, so it also suppresses the kernel core for that signal.
+* `/data/start-rb-coredump.sh` — crash-dump launcher: enables the stock
+  `az01-coredump` helper, skips `crashcatch.so`, records rbp's exit
+  status/signal and dmesg, and lists this run's cores in
+  `/data/rbp-diag/<timestamp>/exit-status.txt`. Cores are zstd files under
+  `<media>/Engine Library/coredumps/` (or `/data/coredumps` with no media).
+  With the USB watcher's bind mounts, `choose-dump-directory` can print
+  several mount targets and `az01-coredump` uses only the first line, so the
+  core can land at the USB root instead; the launcher now searches both.
 * `KNOB_VERBOSE=1` → every MIDI event + keycode in `/tmp/knobshim.log`.
 * `cat /tmp/audioshim.log` — negotiated params + `sg`/peaks.
 * `cat /tmp/dfbdig*.log` — DirectFB bring-up (`ROTINIT` line).

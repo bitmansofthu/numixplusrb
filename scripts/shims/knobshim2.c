@@ -71,6 +71,8 @@
  *                   NH08S 1638) - used for the rev/s speed value
  *   JOG_OUT_PPR=n   pulses per revolution sent to rbp (0 = same as JOG_PPR;
  *                   NH08S 3600 = rbp's JogPulse/SAMPLE_PER_PULSE scale)
+ *   (NH08S: SHIFT + right VINYL toggles master-mix recording to USB2; see
+ *    "master-mix recording" below.  No environment variable needed.)
  *   JOG_SPEED_GAIN=n  multiply the reported speed (default 1.0; NH08S 1.5)
  *   JOG_REV=1       reverse jog direction (default 0)
  *   JOG_IDLE_MS=n   ms of inactivity before a speed-0 jog key is sent
@@ -101,6 +103,7 @@
 #include <stdarg.h>
 #include <math.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <sound/asequencer.h>
 
 /* ---- real syscalls (bypass libc interposition) ---- */
@@ -176,6 +179,7 @@ static int is_rbp_process(void)
 #define K_JOG_ROT    0x4305    /* jog wheel rotate: f=speed(rev/s) l=pos */
 #define K_TEMPO_RANGE 0x4107   /* tempo range select (+-6/10/16/WIDE) */
 #define K_MT         0x4108    /* master tempo (key lock) toggle */
+#define K_USBSTOP    0x8002    /* ui::UsbStorageManager "UsbStop" (USB eject) */
 #define K_TEMPO_SLIDER 0x4109  /* tempo slider (pitch fader) */
 #define K_ALOOP      0x4114
 #define K_HOTCUE     0x4113
@@ -804,24 +808,23 @@ static void set_fx_depth(void)
           klog("knobshim2: Beat FX depth -> 50%% (%d)\n", FX_DEPTH_10BIT);
 }
 
-/* NH08S deck FX paddles are momentary, but the RX3's FX ON key is a toggle
- * (the hardware button latches).  UiGetMixBeatFxOn() reads the ON bit from
- * rbp's UI state (g_ui -> [0x38] -> StatWatcher, pure memory reads), so the
- * shim can tell whether the effect is already on before toggling it. */
+/* NH08S deck FX paddles are spring-loaded, but they latch the Beat FX: one
+ * press toggles the effect on, the next toggles it off.  UiGetMixBeatFxOn()
+ * reads the ON bit from rbp's UI state (g_ui -> [0x38] -> StatWatcher, pure
+ * memory reads), so the shim can tell whether the effect is currently on. */
 #define ADDR_UI_MIX_BFX_ON 0x000fe46cUL
 static int bfx_is_on(void)
 {
      return ((int (*)(void))ADDR_UI_MIX_BFX_ON)() != 0;
 }
 
-/* set by the FX-assign knob or a deck paddle: stops the startup thread that
- * forces the Beat FX channel back to MASTER. */
+/* set by the FX-assign knob: stops the startup thread that forces the Beat FX
+ * channel back to MASTER. */
 static volatile int g_bfxch_user_set;
 
-/* per-deck paddle state: held, and whether the effect was already on when the
- * paddle went down (if it was, the release must not switch it off). */
+/* per-deck paddle state: set between the press and release so a repeated
+ * note-on while the paddle is held only toggles the effect once. */
 static int fx_paddle_down[2];
-static int fx_paddle_was_on[2];
 
 /* ---- NH08S pad layer ------------------------------------------------------
  * The Mixstream Pro Plus has only FOUR performance pads per deck, but rbp's
@@ -885,6 +888,345 @@ static int nh08s_pad_mode(int deck)
       * flag is set (+0x79..+0x7c), so 4..7 mean HOT CUE/AUTO LOOP/SLIP LOOP/
       * BEAT JUMP respectively.  Mask off that flag for pad routing/LEDs. */
      return (int)(*(unsigned char *)((char *)d + NH08S_STAT_PADMODE) & 3);
+}
+
+/* ---- NH08S SHIFT + SoundSwitch: native USB stop + host-side eject -------
+ *
+ * rbp's ui::UsbStorageManager::onKey() only accepts the native "UsbStop"
+ * keycode (0x8002) on the manager's own channel, and rbp creates one manager
+ * per USB source (channels 1 and 2).  The physical RX3 has two USB STOP
+ * buttons, so the default here mirrors pressing both at once: press both
+ * channels, then release both, with no gap.  If that races in rbp's
+ * UsbStopReqHandler, set USBSTOP_SEQUENTIAL=1 to send channel 1, wait
+ * USBSTOP_GAP_MS (default 150 ms), then channel 2.
+ *
+ * rbp runs inside the chroot and cannot exec /data/usb-eject.sh.  It writes a
+ * short request to /tmp (bind-mounted from the host) and the host-side
+ * usb-watch.sh consumes it and runs the eject script. */
+#define USB_EJECT_REQ "/tmp/usb-eject.req"
+
+static volatile int usb_eject_active = 0;
+
+static void usbstop_channel(int ch)
+{
+     send_rx_key(K_USBSTOP, OP_PRESS, ch, 0);
+     send_rx_key(K_USBSTOP, OP_RELEASE, ch, 0);
+}
+
+static void usb_eject_request(const char *mode)
+{
+     int fd = real_open(USB_EJECT_REQ, O_WRONLY | O_CREAT | O_TRUNC);
+     char buf[96];
+     int n;
+
+     if (fd < 0) {
+          klog("knobshim2: usb-eject request failed: %s\n", strerror(errno));
+          return;
+     }
+     /* usb-watch.sh compares this with `date +%s`; use wall-clock seconds,
+      * not CLOCK_MONOTONIC uptime, or the request is treated as stale. */
+     n = snprintf(buf, sizeof(buf), "%lu %s\n",
+                  (unsigned long)time(NULL), mode);
+     if (n > 0)
+          (void)write(fd, buf, (size_t)n);
+     real_close(fd);
+     klog("knobshim2: usb-eject request -> %s (%s)\n", USB_EJECT_REQ, mode);
+}
+
+static void *usb_stop_thread(void *arg)
+{
+     const char *s = getenv("USBSTOP_SEQUENTIAL");
+     int sequential = (s && *s && strcmp(s, "0") != 0);
+
+     (void)arg;
+     if (sequential) {
+          const char *g = getenv("USBSTOP_GAP_MS");
+          int gap = (g && atoi(g) > 0) ? atoi(g) : 150;
+          klog("knobshim2: usb stop sequential: ch1, %d ms, ch2\n", gap);
+          usbstop_channel(1);
+          usleep((useconds_t)gap * 1000);
+          usbstop_channel(2);
+     } else {
+          klog("knobshim2: usb stop parallel: ch1+ch2\n");
+          send_rx_key(K_USBSTOP, OP_PRESS, 1, 0);
+          send_rx_key(K_USBSTOP, OP_PRESS, 2, 0);
+          send_rx_key(K_USBSTOP, OP_RELEASE, 1, 0);
+          send_rx_key(K_USBSTOP, OP_RELEASE, 2, 0);
+     }
+     usb_eject_request(sequential ? "sequential" : "parallel");
+     usb_eject_active = 0;
+     return NULL;
+}
+
+/* ---- NH08S SHIFT + right VINYL: master-mix recording to USB2 ----------
+ *
+ * rbp's native REC key (0x0401) only arms when the USB2 device carries a
+ * rekordbox export, so the shim drives the mixer engine's recorder directly.
+ * MixerEngine owns a WavWriter at +84:
+ *   +149 = prepare accepted (directory present, >= 32 MB free)
+ *   +156 = recording active (set once the writer thread opened the file)
+ * prepare/start/stop only post messages to the writer thread, so every call
+ * is made from rec_thread and the result is polled.
+ *
+ * usb-watch.sh presents slot 2 as /media/usb4/sda1 and publishes
+ * /tmp/usb-name-2.  /tmp/rec-stop.req + /tmp/rec-stop.ack let the host close
+ * the file before an unmount or power cut.
+ */
+#define ME_PREPARE_REC 0x00057744UL
+#define ME_START_REC   0x00057754UL
+#define ME_STOP_REC    0x000577d4UL
+#define REC_DIR        "/media/usb4/sda1/PIONEER REC"
+#define REC_SLOT_FILE  "/tmp/usb-name-2"
+#define REC_KIND_FILE  "/tmp/usb-kind-2"
+#define REC_STOP_REQ   "/tmp/rec-stop.req"
+#define REC_STOP_ACK   "/tmp/rec-stop.ack"
+
+static volatile int rec_toggle_req = 0;
+static int rec_prepare_pending = 0;
+static unsigned long long rec_prepare_ms = 0;
+static int rec_start_pending = 0;
+static unsigned long long rec_start_ms = 0;
+static int rec_stop_on_start = 0;
+static int rec_stop_pending = 0;
+
+static void *rec_writer(void)
+{
+     void *engine = mixer_engine();
+     return engine ? *(void **)((char *)engine + 84) : NULL;
+}
+
+static int rec_active(void)
+{
+     void *w = rec_writer();
+     return w && *(volatile unsigned char *)((char *)w + 156);
+}
+
+static int rec_prepared(void)
+{
+     void *w = rec_writer();
+     return w && *(volatile unsigned char *)((char *)w + 149);
+}
+
+/* volume label published by the watcher; empty when there is none */
+static void rec_slot_label(char *buf, size_t n)
+{
+     int fd = real_open(REC_SLOT_FILE, O_RDONLY);
+     ssize_t r;
+
+     buf[0] = '\0';
+     if (fd < 0)
+          return;
+     r = real_read(fd, buf, n - 1);
+     real_close(fd);
+     if (r <= 0) {
+          buf[0] = '\0';
+          return;
+     }
+     buf[r] = '\0';
+     while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r' ||
+                      buf[r - 1] == ' '))
+          buf[--r] = '\0';
+}
+
+static const char *rec_kind(void)
+{
+     static char kind[16];
+     int fd = real_open(REC_KIND_FILE, O_RDONLY);
+     ssize_t r;
+
+     strcpy(kind, "?");
+     if (fd < 0)
+          return kind;
+     r = real_read(fd, kind, sizeof(kind) - 1);
+     real_close(fd);
+     if (r <= 0) {
+          strcpy(kind, "?");
+          return kind;
+     }
+     kind[r] = '\0';
+     while (r > 0 && (kind[r - 1] == '\n' || kind[r - 1] == '\r'))
+          kind[--r] = '\0';
+     return kind;
+}
+
+static void rec_ack(void)
+{
+     char buf[32];
+     int fd = real_open(REC_STOP_ACK, O_WRONLY | O_CREAT | O_TRUNC);
+     int n;
+
+     if (fd < 0)
+          return;
+     n = snprintf(buf, sizeof(buf), "%lu\n", (unsigned long)time(NULL));
+     if (n > 0)
+          (void)write(fd, buf, (size_t)n);
+     real_close(fd);
+}
+
+static void rec_request_toggle(void)
+{
+     rec_toggle_req = 1;
+}
+
+/* rec_thread: close the file for the host before a detach or power cut */
+static void rec_handle_stop_request(void)
+{
+     char buf[32];
+     int fd = real_open(REC_STOP_REQ, O_RDONLY);
+     ssize_t r;
+     unsigned long stamp, now = (unsigned long)time(NULL);
+
+     if (fd < 0)
+          return;
+     r = real_read(fd, buf, sizeof(buf) - 1);
+     real_close(fd);
+     if (r <= 0)
+          return;                 /* host is still writing the request */
+     buf[r] = '\0';
+     stamp = strtoul(buf, NULL, 10);
+     if (stamp == 0)
+          return;                 /* host is still writing the request */
+     if (now > stamp + 15) {
+          unlink(REC_STOP_REQ);   /* stale request: ignore like the eject path */
+          return;
+     }
+     rec_toggle_req = 0;          /* no new recording while the host ejects */
+     if (rec_prepare_pending) {
+          rec_prepare_pending = 0;
+          rec_stop_on_start = 0;
+     }
+     /* A start is already queued but +156 has not appeared yet.  Leave the
+      * request in place: rec_thread stops the writer as soon as it is active,
+      * and the ack is only written after +156 clears. */
+     if (rec_start_pending || rec_stop_on_start) {
+          rec_stop_on_start = 1;
+          return;
+     }
+     if (rec_active()) {
+          void *engine = mixer_engine();
+          if (!rec_stop_pending) {
+               if (engine)
+                    ((void (*)(void *))ME_STOP_REC)(engine);
+               rec_stop_pending = 1;
+          }
+          for (int i = 0; i < 50 && rec_active(); i++)
+               usleep(50000);
+          if (rec_active())
+               return;            /* still winding down: keep the request */
+     }
+     rec_stop_pending = 0;
+     unlink(REC_STOP_REQ);
+     rec_ack();
+     klog("knobshim2: recorder stopped for media detach\n");
+}
+
+static void rec_do_toggle(void)
+{
+     void *engine = mixer_engine();
+     char label[64];
+
+     if (!engine) {
+          klog("knobshim2: deck2 shift+VINYL -> REC NOT READY (no engine)\n");
+          return;
+     }
+     if (rec_active()) {
+          ((void (*)(void *))ME_STOP_REC)(engine);
+          rec_prepare_pending = 0;
+          rec_start_pending = 0;
+          rec_stop_on_start = 0;
+          rec_stop_pending = 1;
+          klog("knobshim2: deck2 shift+VINYL -> REC STOP\n");
+          return;
+     }
+     if (rec_stop_pending) {
+          klog("knobshim2: deck2 shift+VINYL -> REC BUSY (stopping)\n");
+          return;
+     }
+     if (rec_start_pending) {
+          rec_stop_on_start = 1;
+          klog("knobshim2: deck2 shift+VINYL -> REC STOP (start pending)\n");
+          return;
+     }
+     if (rec_prepare_pending) {
+          rec_prepare_pending = 0;
+          klog("knobshim2: deck2 shift+VINYL -> REC CANCEL (prepare pending)\n");
+          return;
+     }
+     if (access(REC_SLOT_FILE, F_OK) != 0) {
+          klog("knobshim2: deck2 shift+VINYL -> REC NOT READY (no USB2 media)\n");
+          return;
+     }
+     if (access(REC_DIR, F_OK) != 0 &&
+         mkdir(REC_DIR, 0777) != 0 && errno != EEXIST) {
+          klog("knobshim2: deck2 shift+VINYL -> REC NOT READY (mkdir %s: %s)\n",
+               REC_DIR, strerror(errno));
+          return;
+     }
+     {
+          void *w = rec_writer();
+          if (w)
+               *(volatile unsigned char *)((char *)w + 149) = 0;
+     }
+     rec_slot_label(label, sizeof(label));
+     ((void (*)(void *, const char *, int))ME_PREPARE_REC)(engine, REC_DIR, 0);
+     rec_prepare_pending = 1;
+     rec_prepare_ms = now_ms();
+     klog("knobshim2: deck2 shift+VINYL -> REC PREPARE (%s, %s label '%s')\n",
+          REC_DIR, rec_kind(), label);
+}
+
+static void *rec_thread(void *arg)
+{
+     (void)arg;
+     for (;;) {
+          usleep(100000);
+          rec_handle_stop_request();
+          if (rec_stop_pending && !rec_active())
+               rec_stop_pending = 0;
+          if (rec_toggle_req) {
+               rec_toggle_req = 0;
+               rec_do_toggle();
+          }
+          if (rec_prepare_pending) {
+               if (rec_active())
+                    rec_prepare_pending = 0;
+               else if (rec_prepared()) {
+                    void *engine = mixer_engine();
+                    rec_prepare_pending = 0;
+                    if (engine) {
+                         ((void (*)(void *))ME_START_REC)(engine);
+                         rec_start_pending = 1;
+                         rec_start_ms = now_ms();
+                    }
+               } else if (now_ms() - rec_prepare_ms > 3000ULL) {
+                    rec_prepare_pending = 0;
+                    klog("knobshim2: deck2 shift+VINYL -> REC NOT READY "
+                         "(prepare timeout)\n");
+               }
+          }
+          if (rec_start_pending) {
+               if (rec_active()) {
+                    rec_start_pending = 0;
+                    if (rec_stop_on_start) {
+                         void *engine = mixer_engine();
+                         rec_stop_on_start = 0;
+                         if (engine) {
+                              ((void (*)(void *))ME_STOP_REC)(engine);
+                              rec_stop_pending = 1;
+                         }
+                         klog("knobshim2: deck2 shift+VINYL -> REC STOP\n");
+                    } else {
+                         klog("knobshim2: deck2 shift+VINYL -> REC START\n");
+                    }
+               } else if (now_ms() - rec_start_ms > 3000ULL) {
+                    rec_start_pending = 0;
+                    rec_stop_on_start = 0;
+                    klog("knobshim2: deck2 shift+VINYL -> REC NOT READY "
+                         "(start timeout)\n");
+               }
+          }
+     }
+     return NULL;
 }
 
 static void handle_note(int ch, int note, int on)
@@ -978,34 +1320,25 @@ static void handle_note(int ch, int note, int on)
                }
                return;
           }
-          /* Deck FX paddle (ch4 = deck 1, ch5 = deck 2): momentary Beat FX.
-           * The paddle must NOT change the Beat FX channel any more; it only
-           * switches the currently selected effect on while held (and off
-           * again on release, unless it was already on before the press).
-           * The wet/dry level is still seeded because the Mixstream has no
-           * DEPTH knob. */
+          /* Deck FX paddle (ch4 = deck 1, ch5 = deck 2): latching Beat FX
+           * toggle.  Either paddle switches the currently selected effect on,
+           * and the next press switches it off; the release does nothing.
+           * The paddle must NOT change the Beat FX channel.  The wet/dry
+           * level is seeded only when switching the effect on, because the
+           * Mixstream has no DEPTH knob. */
           if ((ch == 4 || ch == 5) && note == 4) {
                int d = ch - 4;                   /* 0 = deck 1, 1 = deck 2 */
                if (on && !fx_paddle_down[d]) {
+                    int was_on = bfx_is_on();
                     fx_paddle_down[d] = 1;
-                    set_fx_depth();
-                    fx_paddle_was_on[d] = bfx_is_on();
-                    if (!fx_paddle_was_on[d]) {
-                         send_rx_key(K_BFX, OP_PRESS, CH_GLOBAL, 0);
-                         send_rx_key(K_BFX, OP_RELEASE, CH_GLOBAL, 0);
-                    }
-                    klog("knobshim2: deck %d FX paddle down -> fx %s (channel "
-                         "unchanged)\n", d + 1,
-                         fx_paddle_was_on[d] ? "already on" : "ON");
-               } else if (!on && fx_paddle_down[d]) {
+                    if (!was_on)
+                         set_fx_depth();
+                    send_rx_key(K_BFX, OP_PRESS, CH_GLOBAL, 0);
+                    send_rx_key(K_BFX, OP_RELEASE, CH_GLOBAL, 0);
+                    klog("knobshim2: deck %d FX paddle -> Beat FX %s "
+                         "(channel unchanged)\n", d + 1, was_on ? "OFF" : "ON");
+               } else if (!on) {
                     fx_paddle_down[d] = 0;
-                    int still_on = bfx_is_on();
-                    if (!fx_paddle_was_on[d]) {
-                         send_rx_key(K_BFX, OP_PRESS, CH_GLOBAL, 0);
-                         send_rx_key(K_BFX, OP_RELEASE, CH_GLOBAL, 0);
-                    }
-                    klog("knobshim2: deck %d FX paddle up -> fx %s (rbp state=%d)\n",
-                         d + 1, fx_paddle_was_on[d] ? "left on" : "OFF", still_on);
                }
                return;
           }
@@ -1037,6 +1370,27 @@ static void handle_note(int ch, int note, int on)
                klog("knobshim2: deck%d shift -> 0x4103 %s\n", d + 1,
                     on ? "press" : "release");
      }
+
+     /* NH08S SHIFT + SoundSwitch (the printed "lighting" button, n34) =
+      * safe USB stop/eject.  An unshifted press keeps its SOURCE mapping in
+      * note_map below.  The stop is sent from a one-shot worker so the MIDI
+      * callback never blocks; see usb_stop_thread() for parallel/sequential. */
+     if (g_nh08s && ch == 15 && note == 34 && shift_down && on) {
+          if (!usb_eject_active) {
+               pthread_t tid;
+               usb_eject_active = 1;
+               if (pthread_create(&tid, NULL, usb_stop_thread, NULL) == 0) {
+                    pthread_detach(tid);
+               } else {
+                    usb_eject_active = 0;
+                    klog("knobshim2: usb stop thread create failed\n");
+               }
+          } else if (verbose) {
+               klog("knobshim2: shift+SoundSwitch ignored (eject in progress)\n");
+          }
+          return;
+     }
+
      if (ch == 15 && note == 25)
           fx_time_btn = on;
 
@@ -1093,7 +1447,8 @@ static void handle_note(int ch, int note, int on)
      }
 
      /* SYNC (deck note 8): tap = SYNC, hold = MASTER.  The SC Live 4 has no
-      * MASTER button, and rbp keeps the two keycodes distinct.
+      * MASTER button, and rbp keeps the two keycodes distinct.  SHIFT is
+      * deliberately ignored here: long-hold is the single MASTER gesture.
       *
       * We deliberately send NOTHING on note-on.  If we sent the SYNC press
       * early and then suppressed the release for a hold, rbp saw a stuck SYNC
@@ -1103,34 +1458,13 @@ static void handle_note(int ch, int note, int on)
       * press (op 0). */
      if (deck_of_ch(ch) >= 0 && note == 8) {
           int d = deck_of_ch(ch);
-          /* SHIFT + SYNC toggles the deck's sync master: rbp's onKey_Master
-           * (0x4111) maps to DjEngineIF::setSyncMaster and acts only on
-           * OP_PRESS, so it is sent as a one-shot press/release.  The sync
-           * release is swallowed (sync_shift latch) and the hold-to-master
-           * timer is disarmed so it cannot send a second MASTER. */
-          static int sync_shift[2];
           if (on) {
-               if (g_nh08s && shift_down) {
-                    sync_held[d] = 0;
-                    if (!sync_shift[d]) {
-                         sync_shift[d] = 1;
-                         sync_hold_fired[d] = 1;
-                         send_rx_key(K_MASTER, OP_PRESS, d + 1, 0);
-                         send_rx_key(K_MASTER, OP_RELEASE, d + 1, 0);
-                         klog("knobshim2: deck %d shift+SYNC -> MASTER 0x4111\n",
-                              d + 1);
-                    }
-               } else {
-                    sync_shift[d] = 0;
-                    sync_press_ms[d] = now_ms();
-                    sync_hold_fired[d] = 0;
-                    sync_held[d] = 1;
-               }
+               sync_press_ms[d] = now_ms();
+               sync_hold_fired[d] = 0;
+               sync_held[d] = 1;
           } else {
                sync_held[d] = 0;
-               if (sync_shift[d]) {
-                    sync_shift[d] = 0;   /* MASTER already toggled on press */
-               } else if (!sync_hold_fired[d]) {
+               if (!sync_hold_fired[d]) {
                     send_rx_key(K_SYNC, OP_PRESS, d + 1, 0);
                     send_rx_key(K_SYNC, OP_RELEASE, d + 1, 0);
                }
@@ -1196,6 +1530,59 @@ static void handle_note(int ch, int note, int on)
           if (view_shift) {
                view_shift = 0;
                send_rx_key(K_SEARCH, OP_RELEASE, CH_GLOBAL, 0);
+               return;
+          }
+     }
+
+     /* NH08S SHIFT + CUE = rbp's TRACK SEARCH < (previous track / return to
+      * the start of the current track).  This is deck-scoped: use this deck's
+      * own SHIFT state, so ch2 controls deck 1 and ch3 controls deck 2 even
+      * when only one SHIFT is held.  Plain CUE keeps its normal K_CUE mapping.
+      * Mirror a real button: OP_PRESS on CUE note-on, OP_RELEASE on CUE
+      * note-off.  The latch keeps the release paired even if SHIFT is let go
+      * first.  An immediate synthetic press+release in one call was ignored. */
+     if (g_nh08s && deck_of_ch(ch) >= 0 && note == 9) {
+          static int cue_shift[2];
+          int d = deck_of_ch(ch);
+          if (on) {
+               if (shift_dn[d]) {
+                    if (!cue_shift[d]) {
+                         cue_shift[d] = 1;
+                         send_rx_key(K_TRREV, OP_PRESS, d + 1, 0);
+                         klog("knobshim2: deck%d shift+CUE -> TRREV 0x%04x press\n",
+                              d + 1, K_TRREV);
+                    }
+                    return;
+               }
+               cue_shift[d] = 0;   /* recover from a missed CUE note-off */
+          } else if (cue_shift[d]) {
+               cue_shift[d] = 0;
+               send_rx_key(K_TRREV, OP_RELEASE, d + 1, 0);
+               klog("knobshim2: deck%d shift+CUE -> TRREV 0x%04x release\n",
+                    d + 1, K_TRREV);
+               return;
+          }
+     }
+
+     /* NH08S SHIFT + right VINYL (deck 2 ch3 note 35) toggles master-mix
+      * recording to USB2.  Only the shifted gesture is swallowed; a plain
+      * VINYL press/release still reaches the K_VINYL mapping below, and the
+      * left deck is untouched.  The latch keeps the release paired even when
+      * SHIFT is let go first (same pattern as SHIFT+CUE). */
+     if (g_nh08s && deck_of_ch(ch) == 1 && note == 35) {
+          static int rec_shift[2];
+          int d = deck_of_ch(ch);
+          if (on) {
+               if (shift_dn[d]) {
+                    if (!rec_shift[d]) {
+                         rec_shift[d] = 1;
+                         rec_request_toggle();
+                    }
+                    return;
+               }
+               rec_shift[d] = 0;   /* recover from a missed note-off */
+          } else if (rec_shift[d]) {
+               rec_shift[d] = 0;
                return;
           }
      }
@@ -3376,5 +3763,7 @@ static void knobshim2_init(void)
      if (pthread_create(&tid, NULL, jog_idle_thread, NULL) == 0)
           pthread_detach(tid);
      if (pthread_create(&tid, NULL, usb_auto_thread, NULL) == 0)
+          pthread_detach(tid);
+     if (g_nh08s && pthread_create(&tid, NULL, rec_thread, NULL) == 0)
           pthread_detach(tid);
 }

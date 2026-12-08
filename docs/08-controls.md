@@ -89,8 +89,8 @@ Read from `NH08S_Controller_Assignments.qml` and implemented in
 | Control | MIDI | rbp keycode |
 |---|---|---|
 | LOAD left / right | **note 1 / 2 on ch15** (measured; the QML nests Load in the deck block but the panel sends global ch15) | `0x4311` K_LOAD (deck 1 / 2) |
-| SYNC | note 8 | `0x4112` (hold → MASTER; **SHIFT + SYNC → `0x4111` K_MASTER**, toggles the sync master) |
-| CUE | note 9 | `0x4102` |
+| SYNC | note 8 | `0x4112` tap; hold → `0x4111` K_MASTER (sync master). SHIFT is ignored for this gesture. |
+| CUE | note 9 | `0x4102`; **SHIFT + CUE → `0x4215` K_TRREV** (previous track / back to track start), deck-scoped |
 | PLAY / PAUSE | note 10 | `0x4101` |
 | Pad mode 1 / 2 / 3 / 4 | notes 11 / 12 / 14 / 13 | `0x4113` HOT CUE, `0x4114` LOOPS, `0x4115` ROLL, `0x4116` BEAT JUMP |
 | Pads 1–4 | notes 15–18 | `0x4117`–`0x411a`; with SHIFT, pads 5–8 (`0x411b`–`0x411e`) except in HOT CUE mode (see below) |
@@ -99,7 +99,8 @@ Read from `NH08S_Controller_Assignments.qml` and implemented in
 | Jog touch | note 33 | `0x4306` |
 | Jog rotate | CC **`0x37` hi + `0x4D` lo** | `0x4305`; 1638 hardware counts/rev → **3600 rbp pulses/rev** (see below) |
 | Wheel | note 35 | `0x4104` VINYL (Shift: scratch) |
-| Shift | note 28 | modifier for SYNC / pitch bend / Wheel / FX select / pads; also gates Settings → SHORTCUT and VIEW → SEARCH. Sends rbp's internal `0x4103` on the deck channel (see pads below) |
+| **SHIFT + Wheel (right deck only)** | note 35 + Shift n28 | start/stop **master-mix recording to USB2** (normally the SD card); the shifted press/release is swallowed, plain VINYL is unchanged (see below) |
+| Shift | note 28 | modifier for CUE / SYNC / pitch bend / Wheel / FX select / pads; also gates Settings → SHORTCUT and VIEW → SEARCH. Sends rbp's internal `0x4103` on the deck channel (see pads below) |
 | Pitch fader | CC `0x1F` + `0x4B` | `0x4109`; top = faster (**opposite of JP21**, whose QML has `invert: true`) |
 
 There is no key lock, slip, loop-in/out or censor button on the NH08S; those
@@ -217,8 +218,8 @@ selector, and **no LEVEL/DEPTH knob**:
 | SHIFT + 2 (FLANGER) | ch4 n1 | — | `0x4491` K_BEATNEXT — Beat FX beat **up** |
 | SHIFT + 3 (DELAY) | ch4 n2 | — | `0x448c` K_BFXCH = **0** — Beat FX to channel 1 (PLAYER_0) |
 | SHIFT + 4 (PHASER) | ch4 n3 | — | `0x448c` K_BFXCH = **1** — Beat FX to channel 2 (PLAYER_1) |
-| paddle deck 1 | ch4 n4 | — | momentary `0x448d` K_BFX (channel unchanged) |
-| paddle deck 2 | ch5 n4 | — | momentary `0x448d` K_BFX (channel unchanged) |
+| paddle deck 1 | ch4 n4 | — | toggle `0x448d` K_BFX: press = on, press again = off (channel unchanged) |
+| paddle deck 2 | ch5 n4 | — | toggle `0x448d` K_BFX: press = on, press again = off (channel unchanged) |
 
 `0x448b K_BFXTYPE` takes the **selector position**, not the internal effect
 type. Verified from rbp's `BeatEffectManager::storeMaxMinValue` jump table,
@@ -243,22 +244,24 @@ So the four NH08S buttons select Echo (pos 1), Flanger (pos 6), Delay
 (pos 0) and Trans (pos 9).
 
 Since there is no depth knob, `knobshim2.c` sends
-`0x448f K_DEPTH = 512/1023 (50 %)` at startup and again before every FX
-activation. Without that value rbp switches the effect on (the FX name turns
-blue on screen) but leaves it fully dry, so the audio does not change.
+`0x448f K_DEPTH = 512/1023 (50 %)` at startup and again whenever a paddle
+switches the effect on. Without that value rbp switches the effect on (the FX
+name turns blue on screen) but leaves it fully dry, so the audio does not
+change.
 
-**Momentary paddles.** The RX3 FX ON button latches, but the Mixstream paddle
-is spring-loaded, so `knobshim2.c` makes it momentary. The paddle does **not**
-change the Beat FX channel any more (the channel starts on **MASTER** and is
+**Latching paddles.** The RX3 FX ON button latches; the Mixstream paddle is
+spring-loaded, so `knobshim2.c` turns each press into a toggle. The paddle does
+**not** change the Beat FX channel (the channel starts on **MASTER** and is
 changed only with SHIFT + DELAY / PHASER):
 
-* pressing a paddle seeds `0x448f K_DEPTH = 512/1023 (50 %)`, then (if the
-  effect is off) a `K_BFX` press+release tap turns it **on**;
-* the matching release tap turns it **off** again.
+* one press switches the currently selected effect **on**, or **off** if it is
+  already on; the release does nothing, so pressing either paddle again
+  reverses it;
+* when switching it on, the press seeds `0x448f K_DEPTH = 512/1023 (50 %)`
+  first, then sends a `K_BFX` press+release tap;
 * `UiGetMixBeatFxOn()` (`rbp` `0x000fe46c`) reads the ON bit out of the UI
-  state so the shim knows whether the user had already latched the effect
-  (e.g. from the touch screen). If it was already on, the paddle leaves it on
-  at release instead of toggling it off.
+  state, so the toggle follows the live engine state, including changes made
+  on the touch screen;
 * the startup thread keeps re-sending `K_BFXCH = 5 (MASTER)` for the first
   ~3 s (rbp's mixer inits after the shim), so the default channel is MASTER.
 
@@ -652,8 +655,48 @@ The NH08S map has no SOURCE key. `knobshim2.c` adds:
 | **Browse push** with a mounted stick and no source selected | `0x0201` K_SOURCE | opens rbp's SOURCE menu (no hardware SOURCE button) |
 | **Browse push** in the SOURCE menu | `0x0209` K_USB1 | selects USB1 and populates the browser |
 | **SoundSwitch** (note 34) | `0x0201` K_SOURCE | reopens the SOURCE menu at any time |
+| **SHIFT + SoundSwitch** | `0x8002` K_USBSTOP on USB manager ch 1+2, then a host eject | safe USB stop/eject; see [15](15-nh08s-power-and-eject.md) |
 
-Details and the measured state variables are in [10 — USB](10-usb.md).
+Details and the measured state variables are in [10 — USB](10-usb.md). The
+eject gesture and the power-button hook are in
+[15 — NH08S power and eject](15-nh08s-power-and-eject.md).
+
+### Master-mix recording to USB2 (NH08S)
+
+**SHIFT + right-deck Wheel (ch3 note 35)** toggles recording of the master mix.
+rbp's native REC key is not usable here: it only arms for a USB2 device whose
+rekordbox export is attached. Instead `knobshim2.c` drives
+`mixerengine::MixerEngine` directly:
+
+```
+prepareRecording("/media/usb4/sda1/PIONEER REC", 0)
+  -> poll WavWriter +149 (prepare accepted)
+  -> startRecording()
+  -> poll WavWriter +156 (recording active)
+stopRecording() -> writer renames RECTMP.WAV to REC###.WAV
+```
+
+The gesture is deck 2 only and swallows just the shifted press/release: plain
+VINYL still toggles vinyl mode, SHIFT + left-deck VINYL is untouched, and JP21
+is unaffected. The target is whatever `usb-watch.sh` placed in **slot 2**
+(`/media/usb4/sda1`, normally the SD card).
+
+Behaviour and limits:
+
+* Files appear as `RECTMP.WAV` while recording and become `REC001.WAV` (next
+  free number) on stop. ~32 MB free space is required; numbering stops at
+  `REC999.WAV`, and rbp ends a recording at ~3 hours.
+* rbp's **status-bar REC icon and REC timer follow the engine state**, so both
+  work with this path. Native error popups (`USB FULL`, `NO USB`, `NOT READY`)
+  do **not**, because they are emitted by rbp's native REC path; failures are
+  logged to `/tmp/knobshim.log` (`REC NOT READY`, `prepare timeout`,
+  `start timeout`).
+* TRACK MARK stays usable while recording (rbp gates it on the same engine
+  status).
+* Before any unmount or power teardown the host asks the shim to stop via
+  `/tmp/rec-stop.req` → `/tmp/rec-stop.ack` (`/data/rec-stop.sh`), so the WAV
+  is finalised instead of being cut mid-write. See
+  [15 — NH08S power and eject](15-nh08s-power-and-eject.md).
 
 Controls the SC Live 4 has that the RX3 does not (or vice versa):
 
