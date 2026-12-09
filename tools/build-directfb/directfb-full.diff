@@ -212,7 +212,7 @@ index cf4ff8f..3a5cf4f 100644
  	fbdev.c			\
  	fbdev_surface_pool.c	\
 diff --git a/systems/fbdev/fbdev.c b/systems/fbdev/fbdev.c
-index 36c295e..748b22e 100644
+index 36c295e..f942ad9 100644
 --- a/systems/fbdev/fbdev.c
 +++ b/systems/fbdev/fbdev.c
 @@ -33,6 +33,7 @@
@@ -223,7 +223,7 @@ index 36c295e..748b22e 100644
  #include <stdio.h>
  #include <stdlib.h>
  #include <errno.h>
-@@ -116,6 +117,109 @@ static int fbdev_ioctl( int request, void *arg, int arg_size );
+@@ -116,6 +117,106 @@ static int fbdev_ioctl( int request, void *arg, int arg_size );
  
  #define FBDEV_IOCTL(request,arg)   fbdev_ioctl( request, arg, sizeof(*(arg)) )
  
@@ -237,8 +237,9 @@ index 36c295e..748b22e 100644
 + *   dst  : physical fb buffer, fw x fh pixels, fpitch bytes/row
 + *   deg  : 90 = left (CCW), 270 = right (CW), 180 = upside down
 + *
-+ * Uses the process-global scratch buffer (shared->rot_scratch) so the
-+ * in-place rotation is safe. 32bpp only.
++ * src lives in the system-memory rot_surface, dst in the mmap()ed
++ * framebuffer, so the two never alias and are rotated without a
++ * full-frame staging copy. 32bpp only.
 + */
 +/* convert RGB565 -> RGB32 (single pixel) */
 +static inline unsigned int
@@ -259,20 +260,16 @@ index 36c295e..748b22e 100644
 +                      int deg )
 +{
 +     FBDevShared *shared = dfb_fbdev->shared;
-+     unsigned char *scratch = shared->rot_scratch;
 +     unsigned int   x, y;
 +     int src_bpp = (shared->rot_src_bpp >= 2) ? shared->rot_src_bpp : 4;
 +
-+     if (!scratch || !src || !dst)
++     if (!src || !dst)
 +          return;
-+
-+     /* copy the whole logical buffer to scratch first (safe in-place) */
-+     memcpy( scratch, src, (size_t)sh * spitch );
 +
 +     if (src_bpp == 2) {
 +          /* RGB16 source -> RGB32 fb: convert while rotating */
 +          for (y = 0; y < (unsigned)sh; y++) {
-+               const unsigned short *srow = (const unsigned short *)(scratch + y * spitch);
++               const unsigned short *srow = (const unsigned short *)(src + y * spitch);
 +               for (x = 0; x < (unsigned)sw; x++) {
 +                    unsigned int *dp;
 +                    unsigned int  px = rgb565_to_rgb32( srow[x] );
@@ -299,7 +296,7 @@ index 36c295e..748b22e 100644
 +     switch (deg) {
 +     case 90: /* left / counter-clockwise: dst(y, sw-1-x) = src(x,y) */
 +          for (y = 0; y < (unsigned)sh; y++) {
-+               const unsigned int *srow = (const unsigned int *)(scratch + y * spitch);
++               const unsigned int *srow = (const unsigned int *)(src + y * spitch);
 +               for (x = 0; x < (unsigned)sw; x++) {
 +                    unsigned int *dp = (unsigned int *)(dst + (sw - 1 - x) * fpitch + y * 4);
 +                    dp[0] = srow[x];
@@ -308,7 +305,7 @@ index 36c295e..748b22e 100644
 +          break;
 +     case 270: /* right / clockwise: dst(x, fw-1-y) = src(x,y) */
 +          for (y = 0; y < (unsigned)sh; y++) {
-+               const unsigned int *srow = (const unsigned int *)(scratch + y * spitch);
++               const unsigned int *srow = (const unsigned int *)(src + y * spitch);
 +               for (x = 0; x < (unsigned)sw; x++) {
 +                    unsigned int *dp = (unsigned int *)(dst + x * fpitch + (fw - 1 - y) * 4);
 +                    dp[0] = srow[x];
@@ -317,7 +314,7 @@ index 36c295e..748b22e 100644
 +          break;
 +     case 180:
 +          for (y = 0; y < (unsigned)sh; y++) {
-+               const unsigned int *srow = (const unsigned int *)(scratch + y * spitch);
++               const unsigned int *srow = (const unsigned int *)(src + y * spitch);
 +               for (x = 0; x < (unsigned)sw; x++) {
 +                    unsigned int *dp = (unsigned int *)(dst + (sh - 1 - y) * fpitch + (sw - 1 - x) * 4);
 +                    dp[0] = srow[x];
@@ -325,7 +322,7 @@ index 36c295e..748b22e 100644
 +          }
 +          break;
 +     default: /* no rotation: plain copy */
-+          memcpy( dst, scratch, (size_t)sh * spitch );
++          memcpy( dst, src, (size_t)sh * spitch );
 +          break;
 +     }
 +}
@@ -333,7 +330,7 @@ index 36c295e..748b22e 100644
  FBDev *dfb_fbdev = NULL;
  
  /******************************************************************************/
-@@ -461,6 +565,7 @@ system_initialize( CoreDFB *core, void **data )
+@@ -461,6 +562,7 @@ system_initialize( CoreDFB *core, void **data )
  
       dfb_fbdev->core   = core;
       dfb_fbdev->shared = shared;
@@ -341,7 +338,7 @@ index 36c295e..748b22e 100644
  
       page_size = direct_pagesize();
  
-@@ -515,10 +620,82 @@ system_initialize( CoreDFB *core, void **data )
+@@ -515,10 +617,82 @@ system_initialize( CoreDFB *core, void **data )
                      "Could not disable console acceleration!\n" );
            goto error;
       }
@@ -424,7 +421,7 @@ index 36c295e..748b22e 100644
       shared->orig_cmap_memory = SHMALLOC( pool_data, 256 * 2 * 4 );
       if (!shared->orig_cmap_memory) {
            ret = D_OOSHM();
-@@ -598,6 +775,15 @@ system_initialize( CoreDFB *core, void **data )
+@@ -598,6 +772,15 @@ system_initialize( CoreDFB *core, void **data )
  
  error:
       if (shared) {
@@ -440,7 +437,7 @@ index 36c295e..748b22e 100644
            if (shared->orig_cmap_memory)
                 SHFREE( pool_data, shared->orig_cmap_memory );
  
-@@ -1188,7 +1374,9 @@ primaryInitLayer( CoreLayer                  *layer,
+@@ -1188,7 +1371,9 @@ primaryInitLayer( CoreLayer                  *layer,
       /* fill out the default configuration */
       config->flags      = DLCONF_WIDTH       | DLCONF_HEIGHT |
                            DLCONF_PIXELFORMAT | DLCONF_BUFFERMODE;
@@ -451,7 +448,7 @@ index 36c295e..748b22e 100644
       config->width      = dfb_config->mode.width  ? dfb_config->mode.width  : default_mode->xres;
       config->height     = dfb_config->mode.height ? dfb_config->mode.height : default_mode->yres;
  
-@@ -1441,7 +1629,19 @@ primarySetRegion( CoreLayer                  *layer,
+@@ -1441,7 +1626,19 @@ primarySetRegion( CoreLayer                  *layer,
                      return ret;
            }
            else {
@@ -472,7 +469,7 @@ index 36c295e..748b22e 100644
                 if (ret)
                      return ret;
            }
-@@ -1485,11 +1685,42 @@ primaryFlipRegion( CoreLayer             *layer,
+@@ -1485,11 +1682,42 @@ primaryFlipRegion( CoreLayer             *layer,
           !dfb_config->pollvsync_after)
            dfb_screen_wait_vsync( dfb_screens_at(DSCID_PRIMARY) );
  
@@ -520,7 +517,7 @@ index 36c295e..748b22e 100644
  
       if ((flags & DSFLIP_WAIT) &&
           (dfb_config->pollvsync_after || !(flags & DSFLIP_ONSYNC)))
-@@ -1542,6 +1775,10 @@ dfb_fbdev_pan( int xoffset, int yoffset, bool onsync )
+@@ -1542,6 +1770,10 @@ dfb_fbdev_pan( int xoffset, int yoffset, bool onsync )
  
       var = &shared->current_var;
  
@@ -531,7 +528,7 @@ index 36c295e..748b22e 100644
       if (var->xres_virtual < xoffset + var->xres) {
            D_ERROR( "DirectFB/FBDev: xres %d, vxres %d, xoffset %d\n",
                      var->xres, var->xres_virtual, xoffset );
-@@ -1670,20 +1907,24 @@ dfb_fbdev_mode_to_var( const VideoMode           *mode,
+@@ -1670,20 +1902,24 @@ dfb_fbdev_mode_to_var( const VideoMode           *mode,
       else
            var.yoffset = 0;
  
@@ -565,7 +562,7 @@ index 36c295e..748b22e 100644
                 break;
  
            case DLBM_BACKSYSTEM:
-@@ -1694,6 +1935,7 @@ dfb_fbdev_mode_to_var( const VideoMode           *mode,
+@@ -1694,6 +1930,7 @@ dfb_fbdev_mode_to_var( const VideoMode           *mode,
                 return DFB_UNSUPPORTED;
       }
  
@@ -573,7 +570,7 @@ index 36c295e..748b22e 100644
       /* Set pixel format */
       var.bits_per_pixel = DFB_BITS_PER_PIXEL(pixelformat);
       var.transp.length  = var.transp.offset = 0;
-@@ -1898,6 +2140,31 @@ dfb_fbdev_test_mode( const VideoMode             *mode,
+@@ -1898,6 +2135,31 @@ dfb_fbdev_test_mode( const VideoMode             *mode,
       if (ret)
            return ret;
  
@@ -605,7 +602,7 @@ index 36c295e..748b22e 100644
       need_mem = DFB_BYTES_PER_LINE( config->format, var.xres_virtual ) *
                  DFB_PLANE_MULTIPLY( config->format, var.yres_virtual );
       if (shared->fix.smem_len < need_mem) {
-@@ -2012,14 +2279,33 @@ dfb_fbdev_set_mode( const VideoMode         *mode,
+@@ -2012,14 +2274,33 @@ dfb_fbdev_set_mode( const VideoMode         *mode,
            return ret;
       }
  
@@ -643,7 +640,7 @@ index 36c295e..748b22e 100644
       }
  
       if (FBDEV_IOCTL( FBIOGET_VSCREENINFO, &var2 )) {
-@@ -2032,17 +2318,28 @@ dfb_fbdev_set_mode( const VideoMode         *mode,
+@@ -2032,17 +2313,28 @@ dfb_fbdev_set_mode( const VideoMode         *mode,
       if (var.xres != var2.xres || var.xres_virtual != var2.xres_virtual ||
           var.yres != var2.yres || var.yres_virtual != var2.yres_virtual)
       {
@@ -679,7 +676,7 @@ index 36c295e..748b22e 100644
  
       shared->current_var = var;
       dfb_fbdev_var_to_mode( &var, &shared->current_mode );
-@@ -2391,6 +2688,14 @@ dfb_fbdev_set_rgb332_palette( void )
+@@ -2391,6 +2683,14 @@ dfb_fbdev_set_rgb332_palette( void )
       return ret;
  }
  
@@ -694,7 +691,7 @@ index 36c295e..748b22e 100644
  static FusionCallHandlerResult
  fbdev_ioctl_call_handler( int           caller,
                            int           call_arg,
-@@ -2403,6 +2708,8 @@ fbdev_ioctl_call_handler( int           caller,
+@@ -2403,6 +2703,8 @@ fbdev_ioctl_call_handler( int           caller,
       const char cursoroff_str[] = "\033[?1;0;0c";
       const char blankoff_str[] = "\033[9;0]";
  
@@ -703,7 +700,7 @@ index 36c295e..748b22e 100644
       if (dfb_config->vt && !dfb_config->kd_graphics && call_arg == FBIOPUT_VSCREENINFO)
            ioctl( dfb_fbdev->vt->fd, KDSETMODE, KD_GRAPHICS );
  
-@@ -2416,6 +2723,8 @@ fbdev_ioctl_call_handler( int           caller,
+@@ -2416,6 +2718,8 @@ fbdev_ioctl_call_handler( int           caller,
            write( dfb_fbdev->vt->fd, blankoff_str, strlen(blankoff_str) );
       }
  
