@@ -603,6 +603,34 @@ dropped. `vu_thread` therefore re-asserts `K_FILTER` (press/release on mixer
 channels 1/2) every 2 s for the first 30 s, and seeds `K_COLOR = 512` (50 %)
 until the panel reports CC11, after which the physical knob owns the value.
 
+#### Intermittent: Sweep FX knob stops adjusting the filter (until rbp restart)
+
+Seen in use: turning either strip's Sweep FX knob had no effect; restarting rbp
+made it work again. This is the **same startup race**, still reachable because
+the re-assert is **time-based, not acknowledgement-based**.
+
+- `vu_thread` retries `K_FILTER` (ch1/ch2) only while `t < 1200` at 40 Hz —
+  i.e. the first **30 s** after the VU bridge is up — and logs the retry only
+  once (`cfx_logged`).
+- rbp's mixer/effect manager can finish later than that on a cold boot
+  (library scan, USB enumeration, cold cache). Every retry is then dropped, the
+  shim stops retrying, and the channel's Sound Color FX is not **Filter**, so
+  CC11 has nothing to sweep. Both strips fail together because the retry loops
+  over ch1 and ch2.
+- A restart repeats the race with a shorter init and usually wins, which is why
+  it "works after a restart".
+
+**Possible fix (not implemented):** make the select acknowledgement-driven
+instead of time-based:
+
+1. keep re-asserting `K_FILTER` while the mixer/effect engine is not yet up
+   (e.g. `mixer_engine()` == NULL), with a generous safety cap instead of a
+   fixed 30 s;
+2. re-assert Filter whenever a `K_COLOR` event arrives and the current CFX type
+   is not Filter (cheap and idempotent — the select is radio-style);
+3. add timestamps and per-attempt logging (plus a "mixer ready" marker) so the
+   next occurrence is directly diagnosable.
+
 ### Pitch fader polarity (NH08S)
 
 The NH08S `SpeedSlider` has **no** `invert: true`, while the JP21 one does, so

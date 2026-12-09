@@ -34,7 +34,7 @@ Symptom → cause → fix.
 | SHIFT + pitch bend + does not switch quantize back off | older shim builds were enable-only | SHIFT + pitch bend + now **toggles** `0x410b` per deck (ch2 = deck 1, ch3 = deck 2); pressing again turns it off ([08](08-controls.md)) |
 | Pitch fader works backwards on Mixstream | JP21 formula assumes `invert: true`; the NH08S QML has no invert | `handle_pitch()` negates for NH08S; top = faster ([08](08-controls.md)) |
 | Jog feels wrong on Mixstream (too fast, or slow / inert after the PPR fix) | rev/s comes from the panel's counts/rev, while rbp drives scratch and seek from the position counter | NH08S sends a **3600-pulse revolution** (`JOG_OUT_PPR`; `JogPulse` = 12.25 samples/pulse) and multiplies the speed by `JOG_SPEED_GAIN=1.5` (rbp bends only above 0.5 rev/s). `JOG_PPR=1638` is the panel's hardware counts/rev. Also make sure `JOG_VERBOSE` is off — per-event logging stalls the wheel ([08](08-controls.md)) |
-| Sweep FX knob does nothing on Mixstream | Filter select sent before rbp's mixer exists, so it is dropped | shim re-asserts `K_FILTER` for 30 s and seeds 50 % until CC11 arrives ([08](08-controls.md)) |
+| Sweep FX knob does nothing on Mixstream (sometimes only until rbp is restarted) | Filter select sent before rbp's mixer exists, so it is dropped; the retry is **time-based (30 s)** and can still be missed on a slow boot | see [Filter / Sound Color FX startup race](#filter--sound-color-fx-startup-race-nh08s); shim re-asserts `K_FILTER` for 30 s ([08](08-controls.md#intermittent-sweep-fx-knob-stops-adjusting-the-filter-until-rbp-restart)) |
 | rbp starts, then Engine comes back | `engine-guardian` / `enginex-*` still running | stop those units before rbp ([11](11-runtime-launcher.md)) |
 | rbp runs ~15 s, then launcher exits and kills it | BusyBox `ps w` lists only the current TTY, so `awk` never finds rbp | use `ps -e -o pid,args` in launcher/watcher ([11](11-runtime-launcher.md)) |
 | A shim fix has no effect after deploy | stale `work/rbx3-run.tgz` built before the shim change | rebuild with `scripts/build-chroot.sh` and verify the `.so` timestamps ([05](05-chroot.md)) |
@@ -45,6 +45,62 @@ Symptom → cause → fix.
 | Stick inserted but rbp shows no USB source; dmesg spams `FAT-fs (sda1): Directory bread(…) failed` | `/media/usb1/sda1` is a **stale mount** of a stick that was pulled (or a watcher restart lost track of it); the new stick enumerated as `sdb1` and `attach()` skipped it as "already mounted" | `usb-watch.sh` now compares the mount source with the current partition and remounts (`stale … remounting`), and detaches a stale mount when no media device is present ([10](10-usb.md)); `sh /data/usb-watch.sh stop; start` re-runs the check |
 | Touch taps land mirrored/rotated | `DFB_ROTATE` does not match the panel orientation | set `DFB_ROTATE=right` on the Mixstream, `left` on the SC Live 4; the shim derives the flip from it ([07](07-touch.md)) |
 | Stick mounts but there is no way to select it (Mixstream) | rbp's SOURCE menu needs the RX3 hardware key; the Mixstream has none | push **Browse** with no source selected, then push again to pick USB1; **SoundSwitch** also opens SOURCE ([10](10-usb.md)) |
+
+## Filter / Sound Color FX startup race (NH08S)
+
+Turning either strip's **Sweep FX knob** (CC11) can have no effect until rbp is
+restarted. This is the startup race described in
+[08](08-controls.md#intermittent-sweep-fx-knob-stops-adjusting-the-filter-until-rbp-restart):
+the `K_FILTER` select is sent before rbp's mixer exists, and the shim's retry is
+**time-based** (every 2 s for the first 30 s). On a slow boot every retry is
+dropped, the Sound Color FX is left unselected, and CC11 has nothing to sweep.
+Both strips fail together because the retry covers ch1 and ch2.
+
+### What `start-rb-coredump.sh` already captures
+
+The launcher runs rbp with `KNOB_VERBOSE=1`, clears the previous run's logs, and
+at rbp exit archives them to `/data/rbp-diag/<RUN_ID>/`:
+
+- `/tmp/knobshim.log` — every MIDI event and keycode (verbose by default).
+- `/data/rbp-p.log`, `/tmp/crash.log`, `/tmp/audioshim.log`,
+  `/data/usbwatch.log`, `/data/edb_d.log`.
+- `exit-status.txt` (rbp exit status/signal), `dmesg.txt`, `cores.txt`,
+  `start.stamp`.
+- The **next** start also copies the previous `/tmp` logs to
+  `/data/rbp-diag/previous/<name>.<new RUN_ID>` before deleting them.
+
+That is enough to tell **whether the knob events arrived**: with verbose on,
+`knobshim2: chX cc11 -> 0x509d val=… (schN)` is logged for each turn, and the
+one-shot `Sound Color FX initialized to Filter…` line shows the initial select.
+
+### Gaps (why the log cannot yet prove the cause)
+
+- `klog()` writes **no timestamps**, so knob events cannot be correlated with
+  rbp/mixer start-up.
+- The 30 s `K_FILTER` re-assert is logged **once** (`cfx_logged`), not per
+  attempt — you cannot see how many retries ran or whether the window was
+  missed.
+- There is no dedicated marker for when rbp's **mixer/effect manager becomes
+  ready**. The only indirect hint is `master cue enabled at startup`, logged
+  once `mixer_engine()` turns non-NULL — and it, too, has no timestamp.
+- `send_rx_key_fl()` does not log the outgoing `K_FILTER`/`K_COLOR` frames, so
+  only inbound panel events are visible; rbp's acceptance is not logged.
+
+So the current logs distinguish "CC11 arrives" from "CC11 does not arrive", but
+not "Filter select was sent and dropped" from "Filter select landed". Closing
+those gaps is part of the proposed fix (timestamps, per-attempt re-assert
+logging, and a mixer-ready marker).
+
+A full power cut can also lose the `/tmp` logs before the end-of-run archive
+runs; stop rbp normally (or let the launcher finish) to preserve them.
+
+### Possible fix
+
+See
+[08](08-controls.md#intermittent-sweep-fx-knob-stops-adjusting-the-filter-until-rbp-restart):
+make the select acknowledgement-driven (retry while the mixer is not ready,
+re-assert on `K_COLOR` when the CFX type is not Filter) instead of relying on
+the fixed 30 s window.
 
 ## Pads (NH08S)
 
@@ -140,6 +196,12 @@ Both changes are implemented in `tools/patch-rbp/rbp_patch.py` behind the opt-in
   With the USB watcher's bind mounts, `choose-dump-directory` can print
   several mount targets and `az01-coredump` uses only the first line, so the
   core can land at the USB root instead; the launcher now searches both.
+  It also runs rbp with `KNOB_VERBOSE=1` and archives
+  `/tmp/knobshim.log`, `/data/rbp-p.log`, `dmesg`, and the exit status to the
+  run directory (and the previous run's logs to `/data/rbp-diag/previous/`),
+  so an intermittent control race can be examined after the fact. Note the
+  gaps listed under [Filter / Sound Color FX startup race](#filter--sound-color-fx-startup-race-nh08s):
+  `klog` has no timestamps and the `K_FILTER` re-assert is logged only once.
 * `KNOB_VERBOSE=1` → every MIDI event + keycode in `/tmp/knobshim.log`.
 * `cat /tmp/audioshim.log` — negotiated params + `sg`/peaks.
 * `cat /tmp/dfbdig*.log` — DirectFB bring-up (`ROTINIT` line).
