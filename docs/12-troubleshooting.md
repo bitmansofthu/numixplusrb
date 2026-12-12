@@ -11,6 +11,7 @@ Symptom → cause → fix.
 | `EINVAL` on `FBIOPUT_VSCREENINFO` | 16 bpp modeset on the fixed 32 bpp DRM fb | use the patched fbdev module |
 | rbp crashes in `DS_HW_Glib3_DFB.c` (`addr=0x30`), `dfb_core_create ret=17` | DirectFB cannot find `/lib/directfb-1.4-6` (RX3 `/lib` is not merged with `/usr/lib`) | add the `/lib/directfb-1.4-6 → /usr/lib/directfb-1.4-6` links ([06](06-display.md)) |
 | rbp exits during display init, `fb0/blank=4` | Engine left the panel in powerdown | `echo 0 > /sys/class/graphics/fb0/blank` before launch ([06](06-display.md)) |
+| Panel **flashes / unreadable** after enabling rotation page flipping | `FBIOPAN_DISPLAY` with nonzero offsets is accepted but page cycling does not latch cleanly on this panel (2026-12-12) | keep the single-buffer rotation; **do not retry legacy fb pan** — use DRM atomic flip/plane for any future tear-free work ([06](06-display.md)) |
 
 ## Startup / controls
 
