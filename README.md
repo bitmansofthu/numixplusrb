@@ -49,7 +49,7 @@ follow immediately after it.
 | Settings keys | **Tap** opens rbp's settings MENU; **SHIFT + Settings** opens rbp's SHORTCUT menu (restored original mapping) | [docs/08](docs/08-controls.md) |
 | Recording | **SHIFT + right-deck Wheel/VINYL** starts/stops master-mix WAV recording into `PIONEER REC` on slot 2 (SD card); native REC icon/timer follow the engine, and eject/power stop the file first | [docs/08](docs/08-controls.md#master-mix-recording-to-usb2-nh08s), [docs/10](docs/10-usb.md) |
 | Audio | 6-channel S24_LE on `hw:1,0`: master 0/1, headphones 2/3 and ETA5805 speakers 4/5; software speaker gain follows CC17; startup mute/fade retained | [docs/09](docs/09-audio.md), [docs/13](docs/13-mixstream-pro-plus-roadmap.md) |
-| Display / touch | Rotated DirectFB deck UI (`DFB_ROTATE=right`), runtime ILI2117 event-node detection and axis mirroring for the Mixstream panel | [docs/06](docs/06-display.md), [docs/07](docs/07-touch.md) |
+| Display / touch | Rotated DirectFB deck UI (`DFB_ROTATE=right`), single-buffered software rotation, runtime ILI2117 event-node detection and axis mirroring for the Mixstream panel | [docs/06](docs/06-display.md), [docs/07](docs/07-touch.md) |
 | LEDs / meters | Transport and FX LEDs mirror rbp state; global stereo 5-LED VU from post-main peaks; pad LEDs and FX-select LEDs follow rbp's own state | [docs/08](docs/08-controls.md) |
 | USB / source | Stick or SD presented as USB1 with `export.pdb` import; Browse push opens SOURCE then selects USB1; SoundSwitch is repurposed as SOURCE; hotplug remounts stale slots | [docs/10](docs/10-usb.md) |
 | Eject / power | **SHIFT + SoundSwitch** stops both USB channels and ejects all removable media; the stock power button runs a graceful rbp shutdown before power-off; the pre-existing `/data/enginex` layer is preserved | [docs/15](docs/15-nh08s-power-and-eject.md) |
@@ -68,6 +68,14 @@ facts.
   MASTER button; those actions use SHIFT gestures or are forced off.
 * Built-in speaker audibility and final touch alignment still need subjective
   confirmation on the Mixstream; the core two-deck workflow is working.
+* Software rotation is single-buffered, so tearing can still be visible during
+  fast waveform/UI motion. Page flipping via `FBIOPAN_DISPLAY` was tried and
+  rolled back because it makes the Mixstream panel flash and become unreadable;
+  any future tear-free attempt needs a DRM atomic flip/plane ([docs/06](docs/06-display.md)).
+* On the Mixstream the Sweep FX (Sound Color FX) knob can miss its startup
+  selection and then stop adjusting the filter until rbp is restarted; see
+  [docs/08](docs/08-controls.md) and [docs/12](docs/12-troubleshooting.md) for the
+  workaround and fix direction.
 * The optional BeatSync NULL fix is opt-in and is not applied to deployed
   binaries.
 * SC Live 4 pad RGB colours and its four-strip mixer behaviour remain
@@ -109,8 +117,10 @@ Pro Plus runs az0x 5.0.19 **scarthgap** with systemd and a newer 6.18 RT
 kernel; the SC Live 4 runs Buildroot 2023.02.11 with a 6.1 kernel. The
 subsystems `rbp` cares about still match closely:
 
-* **Display** — `/dev/fb0` `rockchipdrmfb`, 800×1280 portrait, 32 bpp,
-  triple-buffered. Mixstream needs `DFB_ROTATE=right`.
+* **Display** — `/dev/fb0` `rockchipdrmfb`, 800×1280 portrait, 32 bpp. The fb is
+  3-page-capable (`yres_virtual=3840`), but the rotation module runs
+  single-buffered (`FRONTONLY`); page flipping is disabled because it makes the
+  panel flash. Mixstream needs `DFB_ROTATE=right`.
 * **Touch** — **ILI2117** capacitive; the shim resolves the event node at
   runtime and mirrors both axes for the Mixstream rotation.
 * **Controls** — ALSA MIDI **"Control Surface"** (seq client 16, raw MIDI

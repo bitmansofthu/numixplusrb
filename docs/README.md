@@ -1,6 +1,7 @@
 # docs/
 
-Documentation for the XDJ-RX3 `rb` → Denon SC Live 4 port.
+Documentation for the XDJ-RX3 `rb` port to the Numark Mixstream Pro Plus
+(NH08S) and the original Denon SC Live 4 (JP21).
 
 | # | Document | What it covers |
 |---|---|---|

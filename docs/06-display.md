@@ -5,7 +5,8 @@ The rekordbox UI renders full-screen on the 800×1280 panel, correctly rotated.
 ## Facts (live)
 
 * `/dev/fb0` = `rockchipdrmfb`, **800×1280 portrait**, 32 bpp, stride 3200,
-  triple-buffered (`virtual_size = 800,3840`).
+  3-page-capable (`virtual_size = 800,3840`). The rotation module uses a single
+  page (`FRONTONLY`); page flipping is disabled — see Notes.
 * DSI-1 connector, `modes: 800x1280`. Mali lib bind-mounted at
   `/usr/lib/libmali.so.14.0`.
 
