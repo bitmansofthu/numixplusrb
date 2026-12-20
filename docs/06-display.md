@@ -5,7 +5,8 @@ The rekordbox UI renders full-screen on the 800×1280 panel, correctly rotated.
 ## Facts (live)
 
 * `/dev/fb0` = `rockchipdrmfb`, **800×1280 portrait**, 32 bpp, stride 3200,
-  triple-buffered (`virtual_size = 800,3840`).
+  3-page-capable (`virtual_size = 800,3840`). The rotation module uses a single
+  page (`FRONTONLY`); page flipping is disabled — see Notes.
 * DSI-1 connector, `modes: 800x1280`. Mali lib bind-mounted at
   `/usr/lib/libmali.so.14.0`.
 
@@ -76,9 +77,24 @@ first DirectFB surface setup is unreliable.
 ## Notes
 
 * Do **not** set `layer-size` or `layer-rotate` in `directfbrc`.
-* The DRM fb cannot pan; the driver falls back to `FRONTONLY` and keeps the
-  real `yres_virtual`.
+* Legacy fb page flipping is **not usable** on this panel. The driver advertises
+  3 pages (`yres_virtual=3840`, `xpanstep=ypanstep=1`) and `FBIOPAN_DISPLAY`
+  accepts nonzero offsets, but cycling frames through the off-screen pages makes
+  the panel **flash and become unreadable** (tested 2026-12-12, NH08S panel).
+  Keep the single-buffer rotation (the module still requests `FRONTONLY`).
+  **Do not retry `FBIOPAN_DISPLAY` page flipping here**; a future tear-free
+  attempt should use a DRM atomic flip/plane instead. Implementation notes and
+  the preserved Phase 2 code are in
+  `work/mixstream-pro-plus-rotation-tearing.md` and
+  `work/phase2-pageflip-20261212T174510Z/` (untracked scratch, not shipped).
 * Rotation direction: the SC Live 4 uses `DFB_ROTATE=left`; on the Mixstream
   Pro Plus that renders the UI **upside down**, so `start-rb.sh` defaults to
   `DFB_ROTATE=right` there. Override with `DFB_ROTATE=left|right` for other
   panels. A wrong value shows the UI sideways or inverted, not garbled.
+* The patched fbdev module no longer writes `/tmp/rot_surface.dump` (6 MB per
+  flip) or logs every flip/surface lock to `/tmp/dfbdig9.log`. The one-shot
+  startup/probe logs remain. When rebuilding the module, remember the
+  `patchelf --replace-needed ...so.6 ...so.0` step from
+  `tools/build-directfb/README.md`: without it the module asks for
+  `libdirect-1.4.so.6`, DirectFB fails to load it, and rbp segfaults in
+  `DS_HW_Glib3_DFB.c`.

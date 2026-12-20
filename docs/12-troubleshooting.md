@@ -11,6 +11,7 @@ Symptom → cause → fix.
 | `EINVAL` on `FBIOPUT_VSCREENINFO` | 16 bpp modeset on the fixed 32 bpp DRM fb | use the patched fbdev module |
 | rbp crashes in `DS_HW_Glib3_DFB.c` (`addr=0x30`), `dfb_core_create ret=17` | DirectFB cannot find `/lib/directfb-1.4-6` (RX3 `/lib` is not merged with `/usr/lib`) | add the `/lib/directfb-1.4-6 → /usr/lib/directfb-1.4-6` links ([06](06-display.md)) |
 | rbp exits during display init, `fb0/blank=4` | Engine left the panel in powerdown | `echo 0 > /sys/class/graphics/fb0/blank` before launch ([06](06-display.md)) |
+| Panel **flashes / unreadable** after enabling rotation page flipping | `FBIOPAN_DISPLAY` with nonzero offsets is accepted but page cycling does not latch cleanly on this panel (2026-12-12) | keep the single-buffer rotation; **do not retry legacy fb pan** — use DRM atomic flip/plane for any future tear-free work ([06](06-display.md)) |
 
 ## Startup / controls
 
@@ -29,12 +30,12 @@ Symptom → cause → fix.
 | Quantize stays on (Mixstream has no QUANTIZE key) | rbp's engine state is inherited from the RX3 | `nh08s_quantize_off()` forces deck 1/2 + Beat FX quantize off for the first 30 s ([08](08-controls.md)) |
 | Settings button opens rbp's menu but SHIFT + Settings does nothing | the Settings key is global note 7, while Shift is the per-deck note 28 | `handle_note()` sends `0x0206` K_MENU normally and `0x0210` K_SHORTCUT while Shift is held ([08](08-controls.md)) |
 | FX select LEDs are all dark on the Mixstream | rbp's `StatWatcher` is null before initialisation, or the selector position is one of the 10 without a button | the shim mirrors byte `+0xa` (`g_ui → +0x38 → +0x1c`); positions 0/1/6/9 light Delay/Echo/Flanger/Trans and everything else is deliberately off ([08](08-controls.md)) |
-| Deck FX paddle no longer moves Beat FX to that deck | by design: the paddle is momentary only and never changes the channel | Beat FX starts on **MASTER**; use SHIFT + DELAY (ch1) / SHIFT + PHASER (ch2) ([08](08-controls.md)) |
-| SHIFT + SYNC does nothing (or just syncs) | Shift is the per-deck note 28 and must be down *before* SYNC | hold deck Shift, then press SYNC → `0x4111` K_MASTER; the release is swallowed so no `K_SYNC` is sent ([08](08-controls.md)) |
+| Deck FX paddle no longer moves Beat FX to that deck | by design: the paddle toggles the effect on/off but never changes the channel | Beat FX starts on **MASTER**; use SHIFT + DELAY (ch1) / SHIFT + PHASER (ch2) ([08](08-controls.md)) |
+| Master deck cannot be selected on the Mixstream | there is no dedicated MASTER button; SHIFT + SYNC is no longer mapped | hold deck SYNC (note 8) for ~600 ms → `0x4111` K_MASTER; a plain tap still sends `0x4112` K_SYNC ([08](08-controls.md)) |
 | SHIFT + pitch bend + does not switch quantize back off | older shim builds were enable-only | SHIFT + pitch bend + now **toggles** `0x410b` per deck (ch2 = deck 1, ch3 = deck 2); pressing again turns it off ([08](08-controls.md)) |
 | Pitch fader works backwards on Mixstream | JP21 formula assumes `invert: true`; the NH08S QML has no invert | `handle_pitch()` negates for NH08S; top = faster ([08](08-controls.md)) |
 | Jog feels wrong on Mixstream (too fast, or slow / inert after the PPR fix) | rev/s comes from the panel's counts/rev, while rbp drives scratch and seek from the position counter | NH08S sends a **3600-pulse revolution** (`JOG_OUT_PPR`; `JogPulse` = 12.25 samples/pulse) and multiplies the speed by `JOG_SPEED_GAIN=1.5` (rbp bends only above 0.5 rev/s). `JOG_PPR=1638` is the panel's hardware counts/rev. Also make sure `JOG_VERBOSE` is off — per-event logging stalls the wheel ([08](08-controls.md)) |
-| Sweep FX knob does nothing on Mixstream | Filter select sent before rbp's mixer exists, so it is dropped | shim re-asserts `K_FILTER` for 30 s and seeds 50 % until CC11 arrives ([08](08-controls.md)) |
+| Sweep FX knob does nothing on Mixstream (sometimes only until rbp is restarted) | Filter select sent before rbp's mixer exists, so it is dropped; the retry is **time-based (30 s)** and can still be missed on a slow boot | see [Filter / Sound Color FX startup race](#filter--sound-color-fx-startup-race-nh08s); shim re-asserts `K_FILTER` for 30 s ([08](08-controls.md#intermittent-sweep-fx-knob-stops-adjusting-the-filter-until-rbp-restart)) |
 | rbp starts, then Engine comes back | `engine-guardian` / `enginex-*` still running | stop those units before rbp ([11](11-runtime-launcher.md)) |
 | rbp runs ~15 s, then launcher exits and kills it | BusyBox `ps w` lists only the current TTY, so `awk` never finds rbp | use `ps -e -o pid,args` in launcher/watcher ([11](11-runtime-launcher.md)) |
 | A shim fix has no effect after deploy | stale `work/rbx3-run.tgz` built before the shim change | rebuild with `scripts/build-chroot.sh` and verify the `.so` timestamps ([05](05-chroot.md)) |
@@ -46,6 +47,62 @@ Symptom → cause → fix.
 | Touch taps land mirrored/rotated | `DFB_ROTATE` does not match the panel orientation | set `DFB_ROTATE=right` on the Mixstream, `left` on the SC Live 4; the shim derives the flip from it ([07](07-touch.md)) |
 | Stick mounts but there is no way to select it (Mixstream) | rbp's SOURCE menu needs the RX3 hardware key; the Mixstream has none | push **Browse** with no source selected, then push again to pick USB1; **SoundSwitch** also opens SOURCE ([10](10-usb.md)) |
 
+## Filter / Sound Color FX startup race (NH08S)
+
+Turning either strip's **Sweep FX knob** (CC11) can have no effect until rbp is
+restarted. This is the startup race described in
+[08](08-controls.md#intermittent-sweep-fx-knob-stops-adjusting-the-filter-until-rbp-restart):
+the `K_FILTER` select is sent before rbp's mixer exists, and the shim's retry is
+**time-based** (every 2 s for the first 30 s). On a slow boot every retry is
+dropped, the Sound Color FX is left unselected, and CC11 has nothing to sweep.
+Both strips fail together because the retry covers ch1 and ch2.
+
+### What `start-rb-coredump.sh` already captures
+
+The launcher runs rbp with `KNOB_VERBOSE=1`, clears the previous run's logs, and
+at rbp exit archives them to `/data/rbp-diag/<RUN_ID>/`:
+
+- `/tmp/knobshim.log` — every MIDI event and keycode (verbose by default).
+- `/data/rbp-p.log`, `/tmp/crash.log`, `/tmp/audioshim.log`,
+  `/data/usbwatch.log`, `/data/edb_d.log`.
+- `exit-status.txt` (rbp exit status/signal), `dmesg.txt`, `cores.txt`,
+  `start.stamp`.
+- The **next** start also copies the previous `/tmp` logs to
+  `/data/rbp-diag/previous/<name>.<new RUN_ID>` before deleting them.
+
+That is enough to tell **whether the knob events arrived**: with verbose on,
+`knobshim2: chX cc11 -> 0x509d val=… (schN)` is logged for each turn, and the
+one-shot `Sound Color FX initialized to Filter…` line shows the initial select.
+
+### Gaps (why the log cannot yet prove the cause)
+
+- `klog()` writes **no timestamps**, so knob events cannot be correlated with
+  rbp/mixer start-up.
+- The 30 s `K_FILTER` re-assert is logged **once** (`cfx_logged`), not per
+  attempt — you cannot see how many retries ran or whether the window was
+  missed.
+- There is no dedicated marker for when rbp's **mixer/effect manager becomes
+  ready**. The only indirect hint is `master cue enabled at startup`, logged
+  once `mixer_engine()` turns non-NULL — and it, too, has no timestamp.
+- `send_rx_key_fl()` does not log the outgoing `K_FILTER`/`K_COLOR` frames, so
+  only inbound panel events are visible; rbp's acceptance is not logged.
+
+So the current logs distinguish "CC11 arrives" from "CC11 does not arrive", but
+not "Filter select was sent and dropped" from "Filter select landed". Closing
+those gaps is part of the proposed fix (timestamps, per-attempt re-assert
+logging, and a mixer-ready marker).
+
+A full power cut can also lose the `/tmp` logs before the end-of-run archive
+runs; stop rbp normally (or let the launcher finish) to preserve them.
+
+### Possible fix
+
+See
+[08](08-controls.md#intermittent-sweep-fx-knob-stops-adjusting-the-filter-until-rbp-restart):
+make the select acknowledgement-driven (retry while the mixer is not ready,
+re-assert on `K_COLOR` when the CFX type is not Filter) instead of relying on
+the fixed 30 s window.
+
 ## Pads (NH08S)
 
 | Symptom | Cause | Fix |
@@ -55,6 +112,24 @@ Symptom → cause → fix.
 | SHIFT + pad does not delete a hot cue | `(1<<16)|keycode` only stores the low 16 bits in `IKeyInput+0x8`, so rbp never sees SHIFT | send `0x4103` press/release on the deck channel while note 28 is held; `sendKey()`'s `isPressed(0x4103, ch)` makes `pad_HotCue()` clear the cue ([08](08-controls.md)) |
 | All four pads dark / wrong in HOT CUE mode | rbp's `LedStat` ids 18–25 were not mirrored, or the panel needs `LedType.Simple` velocities | use Note On `0x7f` / Note Off `0x00`, state 2 = blink ([08](08-controls.md)) |
 
+## Beat sync / audio-thread crashes
+
+### SIGSEGV in `playengine::BeatSync::checkPrecision()` (NH08S, 2026-11-26 12:06 UTC)
+
+- Core: `/media/usb1/sda1/JuceALSA.2026-11-26T120600Z.core.zst` (plus `.metadata` and `.log.zst`), PID 832, `signal=11`.
+- Stack: `djengine::DjEngineIF::audioDeviceIOCallback` → `playengine::SyncMgr::sync` → `BeatSync::checkAllPrecision` → `checkPrecision`; fault at `0x7c404`, `ldr r2, [r3, #0x24]` with `r3 = 0`.
+- `BeatSync` keeps two 88-byte `BeatSyncInfo` records: `+0` is `Player*`, `+4` is the cached `Player::getBeatPosInfo()` pointer. Deck 1's pointer is valid; deck 2's is NULL.
+- Deck 2 also has `Player::readerOwner.reader == NULL` (deck 1's is valid). `getBeatPosInfo()` returns `reader->beatPos` via `ReaderOwner +4` then `+0x69c`, so with no loaded reader it returns NULL.
+- `BeatSync::duplicateMaster()` (`0x7ca08`) stores that NULL at `BeatSyncInfo[1]+4` and still arms the precision path; the audio thread dereferences it on the next callback.
+- Timing: USB detach/attach and `export.pdb` reopen at 12:05:01–12:05:34, then SOURCE/BACK/BROWSE and deck-2 PLAY (`0x4101`) immediately before the crash. Earlier USB-only sessions without deck-2 PLAY did not crash.
+- The function is byte-identical to stock `extracted/rbp-audio`; this is **not** caused by our rbp patch, the shims, or the DirectFB/fbdev work.
+
+**Minimal fix (crash suppression):** a NULL guard on the four `ldr ..., [BeatPosInfo, #0x24]` sites — `checkPrecision()` at `0x7c310` / `0x7c404` and `calcBeatDifference()` at `0x7d3a4` / `0x7d484`. A 24-byte ARM code cave checks the pointer and sets the loaded value to 0, letting the existing `cmp ..., #0` path skip the precision correction. This stops the SIGSEGV but leaves the stale sync state, so the correction is silently skipped.
+
+**Root-cause fix (preferred):** in `duplicateMaster()` (`0x7caa8`, `0x7cc78`, `0x7ccf4`) make the cached `getBeatPosInfo()` stores conditional so a NULL pointer is never written to `BeatSyncInfo+4`. The optional patch combines this with the NULL-safe cave above, so an already-armed `+25`/`+49` precision gate cannot crash the audio thread even if the pointer was left NULL by another path. `syncBeat()`'s own dereferences (`0x7b4ac`, `0x7b558`, `0x7b570`, `0x7b6a4`) are already behind a reader-ready check.
+
+Both changes are implemented in `tools/patch-rbp/rbp_patch.py` behind the opt-in flag `--fix-beat-sync-null`; they are **not** part of the standard build. No patched binary has been built or deployed; rbp was restarted unchanged for further observation.
+
 ## USB
 
 | Symptom | Cause | Fix |
@@ -62,6 +137,24 @@ Symptom → cause → fix.
 | Stick never detected | `usb-watch.sh` not running, or wrong bus | SC Live 4 media port is **usb1** (`USBWATCH_BUSES="1 2 3"`) ([10](10-usb.md)) |
 | Generic "USB1", 0 tracks after a restart | stale DeviceSQL guard/req locks | `rm -f /tmp/guard_LocalDBServer /tmp/req_LocalDBServer`, then re-notify ([10](10-usb.md)) |
 | Stick ejects after ~30 s | `edisksd.service` running | stop it in the launcher |
+| SHIFT + SoundSwitch does nothing | SHIFT not held first, or the eject latch is still set | hold deck SHIFT, then press SoundSwitch; watch `/tmp/knobshim.log` with `KNOB_VERBOSE=1` ([15](15-nh08s-power-and-eject.md)) |
+| Only one deck stops on eject | parallel `UsbStop 0x8002` burst coalesced in rbp | restart rbp with `USBSTOP_SEQUENTIAL=1` (`USBSTOP_GAP_MS` to tune) ([15](15-nh08s-power-and-eject.md)) |
+| Eject reports `unmount FAILED` | a file in the mount is still open | stop playback/browser; the script retries lazily and still releases the device. Full log: `/data/usb-eject.log` ([15](15-nh08s-power-and-eject.md)) |
+| Ejected stick remounts immediately | USB watcher restarted before the device disappeared, or `edisksd` is running | the watcher is stopped during eject; stop `edisksd` ([10](10-usb.md)) |
+| SD card not seen as USB2 | card inserted while `edisksd` owns it, or its `/sys/block/<dev>/device/type` is not `SD` | `sh /data/usb-watch.sh status` lists detected media and both slots; the internal eMMC (`MMC`) is deliberately ignored ([10](10-usb.md)) |
+| Ejected SD card remounts by itself | the card is still in the slot | expected: it stays in `/tmp/usb-held` until pulled and reinserted ([15](15-nh08s-power-and-eject.md)) |
+| SHIFT + right VINYL logs `REC NOT READY (no USB2 media)` | slot 2 has no card/stick, or `/tmp/usb-name-2` is missing | insert media and confirm `sh /data/usb-watch.sh status`; the shim gates on `/tmp/usb-name-2` ([10](10-usb.md)) |
+| SHIFT + right VINYL logs `prepare timeout` / `start timeout` | target not writable, less than ~32 MB free, or 999 files already used | check `/tmp/knobshim.log`, free space on `PIONEER REC/` and the file count ([08](08-controls.md#master-mix-recording-to-usb2-nh08s)) |
+| REC icon invisible but a WAV keeps growing | on-screen status reads the engine, which is recording; the icon may not repaint until the next UI tick | stop with the same gesture and check `/tmp/knobshim.log` for `REC START`/`REC STOP` ([08](08-controls.md#master-mix-recording-to-usb2-nh08s)) |
+| `RECTMP.WAV` left after removing a card | recording was cut without the mailbox stop | always eject with SHIFT + SoundSwitch or the power button; `/data/rec-stop.sh` finalises the WAV first ([15](15-nh08s-power-and-eject.md)) |
+
+## Power button
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Power button still hard-powers-off without teardown | hook not installed (missing `/data/poweroff-hook.so` or `/data/rbp-shutdown.sh`) or the daemon failed to restart | `systemctl cat az01-power-button.service` must show the `/run` drop-in; check `/data/start-rb.log` and `/data/rbp-shutdown.log` ([15](15-nh08s-power-and-eject.md)) |
+| Hook remains active after returning to Engine OS | `stop-rbp-return-engine.sh` was not used | remove `/run/systemd/system/az01-power-button.service.d` and restart the unit ([15](15-nh08s-power-and-eject.md)) |
+| No `/data/rbp-shutdown.log` after pressing power | daemon did not call libc `reboot()` or the `.so` failed to load | `systemctl status az01-power-button.service`; check the daemon environment ([15](15-nh08s-power-and-eject.md)) |
 
 ## Audio
 
@@ -94,7 +187,22 @@ Symptom → cause → fix.
 ## Diagnostic tools
 
 * `tools/touchdump` (static ARM) — ILI2117 ranges + live events.
-* `crashcatch.so` — SIGSEGV `pc`/`lr` → `/tmp/crash.log`.
+* `crashcatch.so` — SIGSEGV only: `pc`/`lr` → `/tmp/crash.log`; its handler
+  exits the process, so it also suppresses the kernel core for that signal.
+* `/data/start-rb-coredump.sh` — crash-dump launcher: enables the stock
+  `az01-coredump` helper, skips `crashcatch.so`, records rbp's exit
+  status/signal and dmesg, and lists this run's cores in
+  `/data/rbp-diag/<timestamp>/exit-status.txt`. Cores are zstd files under
+  `<media>/Engine Library/coredumps/` (or `/data/coredumps` with no media).
+  With the USB watcher's bind mounts, `choose-dump-directory` can print
+  several mount targets and `az01-coredump` uses only the first line, so the
+  core can land at the USB root instead; the launcher now searches both.
+  It also runs rbp with `KNOB_VERBOSE=1` and archives
+  `/tmp/knobshim.log`, `/data/rbp-p.log`, `dmesg`, and the exit status to the
+  run directory (and the previous run's logs to `/data/rbp-diag/previous/`),
+  so an intermittent control race can be examined after the fact. Note the
+  gaps listed under [Filter / Sound Color FX startup race](#filter--sound-color-fx-startup-race-nh08s):
+  `klog` has no timestamps and the `K_FILTER` re-assert is logged only once.
 * `KNOB_VERBOSE=1` → every MIDI event + keycode in `/tmp/knobshim.log`.
 * `cat /tmp/audioshim.log` — negotiated params + `sg`/peaks.
 * `cat /tmp/dfbdig*.log` — DirectFB bring-up (`ROTINIT` line).
