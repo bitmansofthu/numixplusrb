@@ -46,6 +46,7 @@ follow immediately after it.
 |---|---|---|
 | Runtime | Patched ARM32 `rbp` in the soft-float glibc-2.13 chroot; manual launcher with core capture and real exit-status reporting (`/data/start-rb-coredump.sh` during diagnosis) | [docs/11](docs/11-runtime-launcher.md), [docs/13](docs/13-mixstream-pro-plus-roadmap.md) |
 | Controls | Full NH08S MIDI map: decks on ch 2/3, four pads per deck plus SHIFT page, jog touch/rotate, pitch fader/bend, browse/menu/view, two mixer strips and Beat FX | [docs/08](docs/08-controls.md) |
+| Beat FX | Four select buttons are Echo, Flanger, Delay and **Phaser**; `SHIFT + DELAY` / `SHIFT + PHASER` select channel 1 / 2, and pressing the same channel button again returns Beat FX to **MASTER**; the deck paddles toggle the effect without changing the channel | [docs/08](docs/08-controls.md) |
 | Settings keys | **Tap** opens rbp's settings MENU; **SHIFT + Settings** opens rbp's SHORTCUT menu (restored original mapping) | [docs/08](docs/08-controls.md) |
 | Recording | **SHIFT + right-deck Wheel/VINYL** starts/stops master-mix WAV recording into `PIONEER REC` on slot 2 (SD card); native REC icon/timer follow the engine, and eject/power stop the file first | [docs/08](docs/08-controls.md#master-mix-recording-to-usb2-nh08s), [docs/10](docs/10-usb.md) |
 | Audio | 6-channel S24_LE on `hw:1,0`: master 0/1, headphones 2/3 and ETA5805 speakers 4/5; software speaker gain follows CC17; startup mute/fade retained | [docs/09](docs/09-audio.md), [docs/13](docs/13-mixstream-pro-plus-roadmap.md) |

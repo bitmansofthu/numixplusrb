@@ -818,9 +818,11 @@ static int bfx_is_on(void)
      return ((int (*)(void))ADDR_UI_MIX_BFX_ON)() != 0;
 }
 
-/* set by the FX-assign knob: stops the startup thread that forces the Beat FX
- * channel back to MASTER. */
+/* set by the Beat FX channel controls: stops the startup thread that forces
+ * the Beat FX channel back to MASTER. */
 static volatile int g_bfxch_user_set;
+/* last Beat FX channel we selected (0 = ch1, 1 = ch2, 5 = MASTER) */
+static int g_bfxch_current = BFX_CH_MASTER;
 
 /* per-deck paddle state: set between the press and release so a repeated
  * note-on while the paddle is held only toggles the effect once. */
@@ -1288,9 +1290,9 @@ static void handle_note(int ch, int note, int on)
            * 11 VinylBrake, 12 SlipRoll, 13 PingPong, 14 Helix; combined
            * with the position table 0->6 1->5 2->13 3->7 4->14 5->1
            * 6->4 7->9 8->10 9->2 10->3 11->12 12->8 13->11 this gives
-           * Echo = pos1, Flanger = pos6, Delay = pos0, Trans = pos9.
-           * The 4th button drives TRANS. */
-          static const int fx_pos[4] = { 1, 6, 0, 9 };
+           * Echo = pos1, Flanger = pos6, Delay = pos0, Phaser = pos7.
+           * The 4th button drives PHASER. */
+          static const int fx_pos[4] = { 1, 6, 0, 7 };
           if (ch == 4 && note >= 0 && note <= 3) {
                if (on) {
                     /* SHIFT + ECHO / SHIFT + FLANGER are the RX3's BEAT < /
@@ -1308,10 +1310,17 @@ static void handle_note(int ch, int note, int on)
                               (dir < 0) ? "BEAT<" : "BEAT>");
                     } else if (shift_down) {
                          int chn = note - 2;   /* DELAY -> 0, PHASER -> 1 */
+                         /* Pressing the same channel button again toggles
+                          * back to MASTER. */
+                         if (g_bfxch_current == chn)
+                              chn = BFX_CH_MASTER;
                          g_bfxch_user_set = 1;
+                         g_bfxch_current = chn;
                          send_rx_key(K_BFXCH, OP_VALUE, CH_GLOBAL, chn);
-                         klog("knobshim2: shift+fx note%d -> BFXCH %d (channel %d)\n",
-                              note, chn, chn + 1);
+                         klog("knobshim2: shift+fx note%d -> BFXCH %d (%s)\n",
+                              note, chn,
+                              chn == BFX_CH_MASTER ? "MASTER" :
+                              (chn == 0 ? "channel 1" : "channel 2"));
                     } else {
                          send_rx_key(K_BFXTYPE, OP_VALUE, CH_GLOBAL, fx_pos[note]);
                          klog("knobshim2: fx select note%d -> position %d\n",
@@ -1922,6 +1931,7 @@ static void handle_fx_assign(int vel)
           return;
      }
      g_bfxch_user_set = 1;
+     g_bfxch_current = param;
      send_rx_key(K_BFXCH, OP_VALUE, CH_GLOBAL, param);
      if (verbose)
           klog("knobshim2: fx assign vel=%d -> BFXCH %d\n", vel, param);
@@ -2965,10 +2975,10 @@ static void led_apply_g(int idx, int note, int on)
  * from ui::StatWatcher::getMixBeatFxType() (0x2c1308):
  *   g_ui [0x02685f2c] -> [+0x38] -> [+0x1c] -> byte +0xa
  * and holds the SELECTOR POSITION (0..13), not the engine's
- * EnBeatEffectType: selecting position 1 stored 1, position 6 stored 6,
- * position 0 stored 0 and position 9 stored 9 (measured on hardware).
+ * EnBeatEffectType: selecting position 1 stored 1, position 6 stored 6
+ * and position 0 stored 0 (measured on hardware).
  * MasterInnards::onEv_BeatEffectType maps 0->Delay(type 6), 1->Echo(5),
- * 6->Flanger(4), 9->Trans(2), so the LED mapping is position-based too.
+ * 6->Flanger(4), 7->Phaser(9), so the LED mapping is position-based too.
  * An out-of-range/unknown position (or a null StatWatcher before rbp has
  * initialised) turns all four LEDs off. */
 static int nh08s_bfx_pos(void)
@@ -2993,7 +3003,7 @@ static void led_refresh_fx(void)
 {
      /* selector position -> panel button note */
      static const signed char pos_note[14] = {
-          2, 0, -1, -1, -1, -1, 1, -1, -1, 3, -1, -1, -1, -1
+          2, 0, -1, -1, -1, -1, 1, 3, -1, -1, -1, -1, -1, -1
      };
      static signed char last[4] = { -1, -1, -1, -1 };
      static int last_pos = -2;

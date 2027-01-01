@@ -200,7 +200,7 @@ Use `JOG_VERBOSE=1 sh /data/start-rbp-debug.sh` when the raw
 | Speaker vol | CC 15 | **CC 17** |
 | Crossfader | CC 14 | CC 14 (same) |
 | Mixer strips | ch 0/1 | ch 0/1 (same: trim CC3, HI CC4, MID CC6, LOW CC8, fader CC14, sweep CC11, PFL n13) |
-| FX | global ch 15 | **ch 4/5**: paddle n4 = K_BFX; select n0–n3 = Echo / Flanger / Delay / Trans (see below) |
+| FX | global ch 15 | **ch 4/5**: paddle n4 = K_BFX; select n0–n3 = Echo / Flanger / Delay / Phaser (see below) |
 | VU out | ch15 CC32/33 bitmask | **ch15 CC32/33**, incremental `[0,14,27,40,53,66]` (5 LEDs) |
 
 #### NH08S Beat FX
@@ -213,11 +213,11 @@ selector, and **no LEVEL/DEPTH knob**:
 | 1 | ch4 n0 | 1 | ECHO |
 | 2 | ch4 n1 | 6 | FLANGER |
 | 3 | ch4 n2 | 0 | DELAY |
-| 4 | ch4 n3 | 9 | **TRANS** (button is labelled Phaser) |
+| 4 | ch4 n3 | 7 | **PHASER** |
 | SHIFT + 1 (ECHO) | ch4 n0 | — | `0x4490` K_BEATPREV — Beat FX beat **down** |
 | SHIFT + 2 (FLANGER) | ch4 n1 | — | `0x4491` K_BEATNEXT — Beat FX beat **up** |
-| SHIFT + 3 (DELAY) | ch4 n2 | — | `0x448c` K_BFXCH = **0** — Beat FX to channel 1 (PLAYER_0) |
-| SHIFT + 4 (PHASER) | ch4 n3 | — | `0x448c` K_BFXCH = **1** — Beat FX to channel 2 (PLAYER_1) |
+| SHIFT + 3 (DELAY) | ch4 n2 | — | `0x448c` K_BFXCH = **0** — Beat FX to channel 1 (PLAYER_0); press again to return to **MASTER** |
+| SHIFT + 4 (PHASER) | ch4 n3 | — | `0x448c` K_BFXCH = **1** — Beat FX to channel 2 (PLAYER_1); press again to return to **MASTER** |
 | paddle deck 1 | ch4 n4 | — | toggle `0x448d` K_BFX: press = on, press again = off (channel unchanged) |
 | paddle deck 2 | ch5 n4 | — | toggle `0x448d` K_BFX: press = on, press again = off (channel unchanged) |
 
@@ -241,7 +241,7 @@ name: Delay Echo PingPong Spiral Helix Reverb Flanger Phaser Filter Trans
 ```
 
 So the four NH08S buttons select Echo (pos 1), Flanger (pos 6), Delay
-(pos 0) and Trans (pos 9).
+(pos 0) and Phaser (pos 7).
 
 Since there is no depth knob, `knobshim2.c` sends
 `0x448f K_DEPTH = 512/1023 (50 %)` at startup and again whenever a paddle
@@ -266,17 +266,19 @@ changed only with SHIFT + DELAY / PHASER):
   ~3 s (rbp's mixer inits after the shim), so the default channel is MASTER.
 
 **Beat FX channel.** SHIFT + DELAY sends `K_BFXCH = 0` (channel 1) and
-SHIFT + PHASER sends `K_BFXCH = 1` (channel 2). Either also sets the
-"user chose the channel" flag that stops the MASTER re-assert thread.
+SHIFT + PHASER sends `K_BFXCH = 1` (channel 2). Pressing the already-selected
+channel button again sends `K_BFXCH = 5` (**MASTER**), so each shift+button
+toggles between its deck and MASTER. Either also sets the "user chose the
+channel" flag that stops the MASTER re-assert thread.
 
 **Select LEDs.** The four FX select buttons (ch4 notes 0–3) are lit to mirror
 rbp's selected effect. The shim reads the selector position from
 `ui::StatWatcher` (`g_ui [0x02685f2c] → +0x38 → +0x1c`, byte `+0xa`) and maps
-position 0→Delay (n2), 1→Echo (n0), 6→Flanger (n1), 9→Trans (n3). Any other
+position 0→Delay (n2), 1→Echo (n0), 6→Flanger (n1), 7→Phaser (n3). Any other
 position, and the null StatWatcher before rbp has initialised, turns all four
 LEDs **off**. The byte stores the 14-position selector index, not the internal
-`EnBeatEffectType` (measured: selecting positions 0/1/6/9 stored exactly
-0/1/6/9).
+`EnBeatEffectType` (measured: selecting positions 0/1/6 stored exactly
+0/1/6).
 
 **SHIFT + ECHO / FLANGER** are the RX3's BEAT `<` / `>` keys: they send
 `0x4490` / `0x4491` with `OP_PRESS` and `l = -1 / +1` (rbp's `asEventCode`
